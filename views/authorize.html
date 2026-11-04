@@ -1,0 +1,13 @@
+<!doctype html>
+<html>
+  <head><title>Authorize</title></head>
+  <body>
+    <h1>Allow <%= query.client_id %> to access your account?</h1>
+    <form method="post" action="/oauth/authorize">
+      <% Object.keys(query).forEach(function(name) { %>
+        <input type="hidden" name="<%= name %>" value="<%= query[name] %>">
+      <% }); %>
+      <button type="submit">Allow</button>
+    </form>
+  </body>
+</html>
