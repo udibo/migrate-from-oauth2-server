@@ -85,7 +85,7 @@ The tests drop and recreate the example's tables in that database first.
 
 | Step | Node.js | PostgreSQL | `@udibo/oauth2` | Last run |
 | --- | --- | --- | --- | --- |
-| `step-0-upstream` | 26 | 18 | — | 2026-11-03 |
+| `step-0-upstream` | 22 and 24 (CI), 26 (local) | 17 (CI), 18 (local) | — | 2026-11-03 |
 
 ## The upstream example's README
 
