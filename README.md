@@ -73,10 +73,8 @@ login page, and replaces `express-oauth-server` and `oauth2-server` with
 The app stays CommonJS. It loads the package, which is ESM only, with
 `require()`, and that is why it needs Node.js 22.12 or later.
 
-**Step 1 needs a `@udibo/oauth2` release that ships the Express adapter**
-(`@udibo/oauth2/express/*`, from udibo/oauth2#170). The lockfile still pins
-0.44.0, which does not have it, so `npm ci` alone does not run step 1, and
-CI stays red, until that release is out and the version is bumped.
+Step 1 pins `@udibo/oauth2` 0.45.0, the first release with the Express
+adapter (`@udibo/oauth2/express/*`).
 
 ### Grants
 
@@ -281,8 +279,7 @@ Do not deploy step 1 without fixing those.
 
 ## Run it
 
-Requirements: Node.js 22.12 or later, PostgreSQL 13 or later, and a
-`@udibo/oauth2` that ships the Express adapter (see step 1 above).
+Requirements: Node.js 22.12 or later and PostgreSQL 13 or later.
 
 ```sh
 npm ci
@@ -354,7 +351,7 @@ every case, and seeds them again when it finishes.
 | Step | Node.js | PostgreSQL | `@udibo/oauth2` | Last run |
 | --- | --- | --- | --- | --- |
 | `step-0-upstream` | 22 and 24 (CI), 26 (local) | 17 (CI), 18 (local) | — | 2026-11-03 |
-| `step-1-udibo-package` | 26 (local) | 18 (local) | 0.44.0 plus the unreleased Express adapter (udibo/oauth2#170 at `a9c6e58`) | 2026-11-04 |
+| `step-1-udibo-package` | 26 (local) | 18 (local) | 0.45.0 | 2026-11-04 |
 
 ## The upstream example's README
 
