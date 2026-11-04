@@ -388,3 +388,270 @@ test('expires access tokens, refresh tokens and authorization codes after their 
       assert.equal(result.body.error, 'invalid_grant');
     });
 });
+
+function withoutParam(url, name) {
+  var parsed = new URL(url, baseUrl);
+  parsed.searchParams.delete(name);
+  return parsed.pathname + parsed.search;
+}
+
+function signedInAt(url) {
+  return signIn(url).then(function(response) {
+    assert.equal(response.status, 302);
+    return sessionCookie(response);
+  });
+}
+
+function revoke(token, client) {
+  return post('/oauth/revoke', { token: token }, { authorization: clientAuthorization(null, client) });
+}
+
+test('refuses an authorization request without a PKCE code_challenge, issuing no code', function() {
+  var url = withoutParam(withoutParam(authorizeUrl('pkce'), 'code_challenge'), 'code_challenge_method');
+  return signedInAt(url)
+    .then(function(cookie) {
+      return fetch(baseUrl + url, { redirect: 'manual', headers: { cookie: cookie } });
+    })
+    .then(function(response) {
+      assert.equal(response.status, 302);
+      var callback = new URL(response.headers.get('location'));
+      assert.equal(callback.origin + callback.pathname, CLIENT.redirectUri);
+      assert.equal(callback.searchParams.get('error'), 'invalid_request');
+      assert.equal(callback.searchParams.get('state'), 'pkce');
+      assert.equal(callback.searchParams.get('code'), null);
+    });
+});
+
+test('refuses an authorization request without state, issuing no code', function() {
+  var url = withoutParam(authorizeUrl('unused'), 'state');
+  return signedInAt(url)
+    .then(function(cookie) {
+      return fetch(baseUrl + url, { redirect: 'manual', headers: { cookie: cookie } });
+    })
+    .then(function(response) {
+      assert.equal(response.status, 302);
+      var callback = new URL(response.headers.get('location'));
+      assert.equal(callback.searchParams.get('error'), 'invalid_request');
+      assert.equal(callback.searchParams.get('code'), null);
+    });
+});
+
+test('refuses a code exchanged without its code_verifier or with another one', function() {
+  return Promise.all([authorize('no-verifier'), authorize('wrong-verifier')])
+    .then(function(callbacks) {
+      return Promise.all([
+        requestToken({
+          grant_type: 'authorization_code',
+          code: callbacks[0].searchParams.get('code'),
+          redirect_uri: CLIENT.redirectUri
+        }).then(json),
+        exchangeCode(callbacks[1].searchParams.get('code'), { code_verifier: crypto.randomBytes(32).toString('base64url') })
+      ]);
+    })
+    .then(function(results) {
+      assert.equal(results[0].status, 400);
+      assert.equal(results[0].body.error, 'invalid_request');
+      assert.equal(results[0].body.access_token, undefined);
+      assert.equal(results[1].status, 400);
+      assert.equal(results[1].body.error, 'invalid_grant');
+      assert.equal(results[1].body.access_token, undefined);
+    });
+});
+
+test('revokes the whole rotation family when a rotated-out refresh token is replayed', function() {
+  var first;
+  var second;
+  return userToken()
+    .then(function(token) {
+      first = token;
+      return requestToken({ grant_type: 'refresh_token', refresh_token: first.refresh_token }).then(json);
+    })
+    .then(function(result) {
+      assert.equal(result.status, 200);
+      second = result.body;
+      return getSecret('Bearer ' + first.access_token);
+    })
+    .then(function(response) {
+      assert.equal(response.status, 401);
+      return getSecret('Bearer ' + second.access_token);
+    })
+    .then(function(response) {
+      assert.equal(response.status, 200);
+      return requestToken({ grant_type: 'refresh_token', refresh_token: first.refresh_token }).then(json);
+    })
+    .then(function(result) {
+      assert.equal(result.status, 400);
+      assert.equal(result.body.error, 'invalid_grant');
+      return getSecret('Bearer ' + second.access_token);
+    })
+    .then(function(response) {
+      assert.equal(response.status, 401);
+      return requestToken({ grant_type: 'refresh_token', refresh_token: second.refresh_token }).then(json);
+    })
+    .then(function(result) {
+      assert.equal(result.status, 400);
+      assert.equal(result.body.error, 'invalid_grant');
+    });
+});
+
+test('issues a machine client an access token for its own credentials, without a refresh token', function() {
+  return requestToken({ grant_type: 'client_credentials' }, null, MACHINE)
+    .then(json)
+    .then(function(result) {
+      assert.equal(result.status, 200);
+      assert.equal(result.body.token_type, 'Bearer');
+      assert.ok(result.body.expires_in > 0);
+      assert.equal(result.body.refresh_token, undefined);
+      return getSecret('Bearer ' + result.body.access_token);
+    })
+    .then(function(response) {
+      assert.equal(response.status, 200);
+    });
+});
+
+test('refuses client_credentials without the machine client\'s secret, and for a client not granted it', function() {
+  return Promise.all([
+    requestToken({ grant_type: 'client_credentials' }, 'wrong', MACHINE).then(json),
+    post('/oauth/token', { grant_type: 'client_credentials', client_id: MACHINE.id }).then(json),
+    requestToken({ grant_type: 'client_credentials' }).then(json)
+  ]).then(function(results) {
+    assert.deepEqual(results.slice(0, 2).map(function(result) {
+      return [result.status, result.body.error, result.body.access_token];
+    }), [
+      [401, 'invalid_client', undefined],
+      [401, 'invalid_client', undefined]
+    ]);
+    assert.equal(results[2].body.error, 'unauthorized_client');
+    assert.equal(results[2].body.access_token, undefined);
+  });
+});
+
+test('stops honouring a grant whose access or refresh token its client revokes', function() {
+  return Promise.all([userToken(), userToken()])
+    .then(function(tokens) {
+      return Promise.all([revoke(tokens[0].access_token), revoke(tokens[1].refresh_token)])
+        .then(function(responses) {
+          assert.deepEqual(responses.map(function(response) {
+            return response.status;
+          }), [200, 200]);
+          return Promise.all(tokens.map(function(token) {
+            return Promise.all([
+              getSecret('Bearer ' + token.access_token).then(function(response) {
+                return response.status;
+              }),
+              requestToken({ grant_type: 'refresh_token', refresh_token: token.refresh_token }).then(json).then(function(result) {
+                return result.body.error;
+              })
+            ]);
+          }));
+        });
+    })
+    .then(function(outcomes) {
+      assert.deepEqual(outcomes, [[401, 'invalid_grant'], [401, 'invalid_grant']]);
+    });
+});
+
+test('ends the successor when its client revokes a refresh token that rotation replaced', function() {
+  var first;
+  var second;
+  return userToken()
+    .then(function(token) {
+      first = token;
+      return requestToken({ grant_type: 'refresh_token', refresh_token: first.refresh_token }).then(json);
+    })
+    .then(function(result) {
+      assert.equal(result.status, 200);
+      second = result.body;
+      return revoke(first.refresh_token);
+    })
+    .then(function(response) {
+      assert.equal(response.status, 200);
+      return Promise.all([
+        getSecret('Bearer ' + second.access_token),
+        requestToken({ grant_type: 'refresh_token', refresh_token: second.refresh_token }).then(json)
+      ]);
+    })
+    .then(function(results) {
+      assert.equal(results[0].status, 401);
+      assert.equal(results[1].body.error, 'invalid_grant');
+    });
+});
+
+test('ignores a revocation request from a client the token was not issued to', function() {
+  return userToken().then(function(token) {
+    return revoke(token.access_token, MACHINE)
+      .then(function(response) {
+        assert.equal(response.status, 200);
+        return getSecret('Bearer ' + token.access_token);
+      })
+      .then(function(response) {
+        assert.equal(response.status, 200);
+      });
+  });
+});
+
+test('takes consent only from this site\'s form, for the request it was shown for', function() {
+  var first = authorizeUrl('first');
+  var second = authorizeUrl('second');
+  var cookie;
+  var consent;
+
+  return signedInAt(first)
+    .then(function(signedIn) {
+      cookie = signedIn;
+      return fetch(baseUrl + first + '&consent=allow&approved=true', { redirect: 'manual', headers: { cookie: cookie } });
+    })
+    .then(function(response) {
+      assert.equal(response.status, 200);
+      return fetch(baseUrl + first, { redirect: 'manual', headers: { cookie: cookie } });
+    })
+    .then(function(response) {
+      assert.equal(response.status, 200);
+      return response.text();
+    })
+    .then(function(html) {
+      consent = hiddenInputs(html).consent;
+      return post('/oauth/consent', { consent: 'forged' }, { cookie: cookie });
+    })
+    .then(function(response) {
+      assert.equal(response.status, 400);
+      return post('/oauth/consent', { consent: consent }, { cookie: cookie });
+    })
+    .then(function(response) {
+      assert.equal(response.status, 302);
+      assert.equal(response.headers.get('location'), first);
+      return fetch(baseUrl + second, { redirect: 'manual', headers: { cookie: cookie } });
+    })
+    .then(function(response) {
+      assert.equal(response.status, 200);
+    });
+});
+
+test('uses a recorded consent once', function() {
+  var url = authorizeUrl('once');
+  var cookie;
+
+  return signedInAt(url)
+    .then(function(signedIn) {
+      cookie = signedIn;
+      return fetch(baseUrl + url, { headers: { cookie: cookie } });
+    })
+    .then(function(response) {
+      return response.text();
+    })
+    .then(function(html) {
+      return post(formAction(html), hiddenInputs(html), { cookie: cookie });
+    })
+    .then(function(response) {
+      assert.equal(response.status, 302);
+      return fetch(baseUrl + url, { redirect: 'manual', headers: { cookie: cookie } });
+    })
+    .then(function(response) {
+      assert.equal(response.status, 302);
+      assert.ok(new URL(response.headers.get('location')).searchParams.get('code'));
+      return fetch(baseUrl + url, { redirect: 'manual', headers: { cookie: cookie } });
+    })
+    .then(function(response) {
+      assert.equal(response.status, 200);
+    });
+});
