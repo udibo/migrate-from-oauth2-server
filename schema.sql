@@ -55,6 +55,19 @@ CREATE TABLE oauth_clients (
 
 
 --
+-- Name: oauth_authorization_codes; Type: TABLE; Schema: public; Owner: -; Tablespace:
+--
+
+CREATE TABLE oauth_authorization_codes (
+    authorization_code text NOT NULL,
+    expires_at timestamp without time zone NOT NULL,
+    redirect_uri text NOT NULL,
+    client_id text NOT NULL,
+    user_id uuid NOT NULL
+);
+
+
+--
 -- Name: users; Type: TABLE; Schema: public; Owner: -; Tablespace:
 --
 
@@ -79,6 +92,14 @@ ALTER TABLE ONLY oauth_tokens
 
 ALTER TABLE ONLY oauth_clients
     ADD CONSTRAINT oauth_clients_pkey PRIMARY KEY (client_id, client_secret);
+
+
+--
+-- Name: oauth_authorization_codes_pkey; Type: CONSTRAINT; Schema: public; Owner: -; Tablespace:
+--
+
+ALTER TABLE ONLY oauth_authorization_codes
+    ADD CONSTRAINT oauth_authorization_codes_pkey PRIMARY KEY (authorization_code);
 
 
 --
