@@ -11,6 +11,7 @@ var fs = require('node:fs');
 var http = require('node:http');
 var path = require('node:path');
 var test = require('node:test');
+var timers = require('node:timers/promises');
 var pg = require('pg');
 var migrate = require('../scripts/migrate-db').migrate;
 
@@ -36,6 +37,7 @@ var CHALLENGE = crypto.createHash('sha256').update(VERIFIER).digest('base64url')
 var db;
 var server;
 var checkpoints = {};
+var HELD_SNAPSHOT_MS = 1000;
 var baseUrl;
 
 function sha256(value) {
@@ -180,11 +182,30 @@ function requestedCheckpoints() {
     });
 }
 
-function migrateOnOwnConnection(prepare) {
+function takeSnapshot() {
+  return db.connect().then(function(holder) {
+    return holder.query('BEGIN ISOLATION LEVEL REPEATABLE READ')
+      .then(function() {
+        return holder.query('SELECT 1');
+      })
+      .then(function() {
+        return function release() {
+          return holder.query('COMMIT').finally(function() {
+            holder.release();
+          });
+        };
+      });
+  });
+}
+
+function migrateOnOwnConnection(prepare, whileMigrating) {
   return db.connect().then(function(client) {
     return (prepare ? prepare(client) : Promise.resolve())
       .then(function() {
-        return migrate(client);
+        return Promise.all([
+          migrate(client),
+          whileMigrating ? whileMigrating() : Promise.resolve()
+        ]);
       })
       .then(function() {
         client.release();
@@ -200,7 +221,18 @@ test.before(function() {
   return requestedCheckpoints()
     .then(function(count) {
       checkpoints.before = count;
-      return migrateOnOwnConnection(stepZeroDatabase);
+      var release;
+      return migrateOnOwnConnection(function(client) {
+        return stepZeroDatabase(client)
+          .then(takeSnapshot)
+          .then(function(releaseSnapshot) {
+            release = releaseSnapshot;
+          });
+      }, function() {
+        return timers.setTimeout(HELD_SNAPSHOT_MS).then(function() {
+          return release();
+        });
+      });
     })
     .then(requestedCheckpoints)
     .then(function(count) {
@@ -225,7 +257,7 @@ test.after(function() {
   });
 });
 
-test('leaves no plain-text secret, token or code in the table or index files once the migration has run', function() {
+test('leaves no plain-text secret, token or code in the table or index files once the migration has run, even past a transaction that still saw them', function() {
   var plainText = [CLIENT.secret, LEGACY.accessToken, LEGACY.refreshToken, LEGACY.code].concat(LEGACY_CLIENTS.map(function(client) {
     return client.secret;
   }));

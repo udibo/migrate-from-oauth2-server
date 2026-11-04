@@ -175,7 +175,12 @@ database afterwards. Switch over with a short stop, not a rolling deploy:
    it has already migrated. It then rewrites the three OAuth tables with
    `VACUUM FULL` and runs `CHECKPOINT`, which needs a superuser or the
    `pg_checkpoint` role. When the role may not, it says so; run `CHECKPOINT`
-   yourself as one.
+   yourself as one. `VACUUM` cannot drop a row version that a transaction
+   still open anywhere in the database may see, so `db:migrate` repeats it
+   until its report shows none left. It gives up after about 30 seconds, with
+   an error, if a transaction stays open that long; end it, then run
+   `VACUUM FULL oauth_clients, oauth_tokens, oauth_authorization_codes;` and
+   `CHECKPOINT;` yourself.
 6. Start step 1, with `ISSUER` set to the site's origin.
 
 To roll back, stop step 1 and restore the backup. That loses every token
