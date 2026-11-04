@@ -50,8 +50,8 @@ migration changes it:
   advisories (versions through 3.1.1), which `express-oauth-server` inherits.
 
 Step 0 also adds weaknesses of its own that a deployment would have to fix: the
-login and consent forms carry no CSRF token (the `SameSite=Lax` cookie is the
-only defence), and sessions live in `express-session`'s in-memory store.
+login and consent forms carry no CSRF token (the `SameSite=Lax` session cookie
+defends the consent form only; nothing defends the login form), and sessions live in `express-session`'s in-memory store.
 
 Do not deploy step 0.
 

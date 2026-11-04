@@ -282,7 +282,37 @@ test('refuses a code exchanged with a different redirect URI', function() {
     })
     .then(function(result) {
       assert.equal(result.status, 400);
+      assert.equal(result.body.error, 'invalid_request');
       assert.equal(result.body.access_token, undefined);
+    });
+});
+
+test('starts a new SameSite=Lax session at sign-in and stops honouring the old one', function() {
+  var url = authorizeUrl('session');
+  var first;
+  var second;
+
+  return signIn(url)
+    .then(function(response) {
+      assert.match(response.headers.get('set-cookie'), /;\s*SameSite=Lax/i);
+      assert.match(response.headers.get('set-cookie'), /;\s*HttpOnly/i);
+      first = sessionCookie(response);
+      return post('/login', { username: USER.username, password: USER.password, redirect: url }, { cookie: first });
+    })
+    .then(function(response) {
+      assert.equal(response.status, 302);
+      second = sessionCookie(response);
+      assert.ok(second);
+      assert.notEqual(second, first);
+      return fetch(baseUrl + url, { redirect: 'manual', headers: { cookie: first } });
+    })
+    .then(function(response) {
+      assert.equal(response.status, 302);
+      assert.equal(new URL(response.headers.get('location'), baseUrl).pathname, '/login');
+      return fetch(baseUrl + url, { redirect: 'manual', headers: { cookie: second } });
+    })
+    .then(function(response) {
+      assert.equal(response.status, 200);
     });
 });
 
