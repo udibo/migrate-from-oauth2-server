@@ -6,17 +6,24 @@
  * After the migrations commit, it rewrites the OAuth tables with VACUUM FULL
  * and runs CHECKPOINT, so the row versions that held plain-text secrets,
  * tokens and codes before the migration leave the table and index files.
- * CHECKPOINT needs a superuser or the pg_checkpoint role; without one it
- * warns and leaves that step to be run by hand.
+ * VACUUM cannot drop a row version another transaction may still see, so
+ * it repeats VACUUM FULL until its report shows none left, for up to
+ * SCRUB_ATTEMPTS tries, and fails if some remain. CHECKPOINT needs a
+ * superuser or the pg_checkpoint role; without one it warns and leaves that
+ * step to be run by hand.
  */
 
 var fs = require('fs');
 var path = require('path');
+var timers = require('node:timers/promises');
 var pg = require('pg');
 
 var directory = path.join(__dirname, '..', 'migrations');
 var SCRUBBED_TABLES = ['oauth_clients', 'oauth_tokens', 'oauth_authorization_codes'];
 var INSUFFICIENT_PRIVILEGE = '42501';
+var SCRUB_ATTEMPTS = 60;
+var SCRUB_INTERVAL_MS = 500;
+var KEPT_ROW_VERSIONS = /^(\d+) dead row versions cannot be removed yet/;
 
 function applyMigrations(client) {
   return fs.readdirSync(directory)
@@ -42,8 +49,54 @@ function applyMigrations(client) {
     }, Promise.resolve());
 }
 
+function vacuumFull(client) {
+  var reports = [];
+  function collect(notice) {
+    var match = KEPT_ROW_VERSIONS.exec(notice.detail || '');
+    if (match) {
+      reports.push(Number(match[1]));
+    }
+  }
+
+  client.on('notice', collect);
+  return client.query('VACUUM (FULL, VERBOSE) ' + SCRUBBED_TABLES.join(', '))
+    .finally(function() {
+      client.removeListener('notice', collect);
+    })
+    .then(function() {
+      return {
+        read: reports.length === SCRUBBED_TABLES.length,
+        kept: reports.reduce(function(sum, count) {
+          return sum + count;
+        }, 0)
+      };
+    });
+}
+
+function vacuumUntilScrubbed(client, attempt) {
+  return vacuumFull(client).then(function(report) {
+    if (!report.read) {
+      console.warn('The migrations are applied and VACUUM FULL ran, but its report could not be read. Run VACUUM (FULL, VERBOSE) ' +
+        SCRUBBED_TABLES.join(', ') + '; and check that no dead row versions remain.');
+      return;
+    }
+
+    if (!report.kept) {
+      return;
+    }
+
+    if (attempt >= SCRUB_ATTEMPTS) {
+      throw new Error(report.kept + ' old row versions are still visible to another transaction');
+    }
+
+    return timers.setTimeout(SCRUB_INTERVAL_MS).then(function() {
+      return vacuumUntilScrubbed(client, attempt + 1);
+    });
+  });
+}
+
 function scrub(client) {
-  return client.query('VACUUM FULL ' + SCRUBBED_TABLES.join(', '))
+  return vacuumUntilScrubbed(client, 1)
     .then(function() {
       return client.query('CHECKPOINT');
     })
@@ -54,7 +107,7 @@ function scrub(client) {
       }
 
       error.message = 'The migrations are applied, but scrubbing the old row versions failed: ' + error.message +
-        '. Run VACUUM FULL ' + SCRUBBED_TABLES.join(', ') + '; then CHECKPOINT; by hand.';
+        '. End the transactions that are still open, then run VACUUM FULL ' + SCRUBBED_TABLES.join(', ') + '; and CHECKPOINT; by hand.';
       throw error;
     });
 }
