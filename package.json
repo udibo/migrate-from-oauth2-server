@@ -9,7 +9,8 @@
     "start": "node index.js",
     "db:setup": "node scripts/setup-db.js",
     "db:migrate": "node scripts/migrate-db.js",
-    "test": "node --test --test-concurrency=1 \"test/*.test.js\""
+    "test": "node --test --test-concurrency=1 \"test/*.test.js\"",
+    "test:contract": "vitest run"
   },
   "engines": {
     "node": ">=22.12"
@@ -22,5 +23,8 @@
     "express": "4.22.3",
     "express-session": "1.19.0",
     "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "vitest": "5.0.5"
   }
 }
