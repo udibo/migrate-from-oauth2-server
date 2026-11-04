@@ -26,11 +26,16 @@ was needed, and each commit message lists its changes.
   2.0.0 pins `oauth2-server` 3.0.0.
 - **Model:** `pg` instead of `pg-promise` (the queries were written for
   `pg`), the method names and return shapes `oauth2-server` 3.0 checks,
-  `revokeToken` for refresh tokens, and storage for authorization codes.
+  `revokeToken` for refresh tokens, and storage for authorization codes. The
+  client is also granted `refresh_token` and `authorization_code`; upstream
+  granted only `password`, so its refresh tokens could never be used.
 - **Server:** construct `ExpressOAuthServer` with `new`, send the rendered
-  pages, add the login and consent views, keep the signed-in user in a session,
-  call the authorize middleware, carry the authorize parameters through login,
-  and redirect only to paths on this site after login.
+  pages, add the login and consent views (rendered with `ejs` 5), keep the
+  signed-in user in a session that starts fresh at sign-in and whose cookie is
+  `SameSite=Lax`, call the authorize middleware, carry the authorize parameters
+  through login, and redirect only to paths on this site after login. Token
+  and code lifetimes can be shortened from the environment, which the tests
+  use.
 - **Seed and tests:** synthetic data and behaviour tests for every flow, which
   every later step keeps passing.
 
@@ -39,9 +44,14 @@ migration changes it:
 
 - **Passwords are stored and compared as plain text.**
 - **The password grant is enabled.** OAuth 2.1 removes it.
-- **The dependencies carry known advisories.** `npm audit` reports seven at
-  step 0, including a critical one in `lodash` and two in `oauth2-server`
-  itself (open redirect and code injection, affecting versions through 3.1.1).
+- **The upstream packages carry known advisories.** `npm audit` reports three
+  at step 0, all through the pinned `oauth2-server` 3.0.0: a critical one in
+  its `lodash`, and `oauth2-server`'s own open-redirect and code-injection
+  advisories (versions through 3.1.1), which `express-oauth-server` inherits.
+
+Step 0 also adds weaknesses of its own that a deployment would have to fix: the
+login and consent forms carry no CSRF token (the `SameSite=Lax` cookie is the
+only defence), and sessions live in `express-session`'s in-memory store.
 
 Do not deploy step 0.
 
@@ -71,7 +81,9 @@ sign in as `alice` / `alice-password`, and allow access; the browser lands on
 the (unserved) callback URL with a `code` to exchange at `/oauth/token`.
 
 Set `SESSION_SECRET` to anything other than its development default outside a
-local run.
+local run. `ACCESS_TOKEN_LIFETIME`, `REFRESH_TOKEN_LIFETIME` and
+`AUTHORIZATION_CODE_LIFETIME` (seconds) override `oauth2-server`'s defaults of
+one hour, two weeks and five minutes.
 
 ## Test
 
@@ -79,7 +91,8 @@ local run.
 DATABASE_URL=postgres://postgres:postgres@localhost:5432/migrate_example npm test
 ```
 
-The tests drop and recreate the example's tables in that database first.
+The tests drop and recreate the example's tables in that database first, and
+set every lifetime to three seconds so one test can wait them out.
 
 ## Tested with
 
@@ -88,6 +101,8 @@ The tests drop and recreate the example's tables in that database first.
 | `step-0-upstream` | 22 and 24 (CI), 26 (local) | 17 (CI), 18 (local) | — | 2026-11-03 |
 
 ## The upstream example's README
+
+Its text as published, with headings demoted to fit this page:
 
 ### PostgreSQL Example
 
