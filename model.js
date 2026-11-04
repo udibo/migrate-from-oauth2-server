@@ -104,6 +104,7 @@ class PostgresClientService {
 function toClient(row) {
   return {
     id: row.client_id,
+    confidential: row.client_secret !== null,
     grants: row.grants,
     redirectUris: row.redirect_uri ? [row.redirect_uri] : [],
   };
