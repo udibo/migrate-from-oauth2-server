@@ -17,6 +17,14 @@ var migrate = require('../scripts/migrate-db').migrate;
 var root = path.join(__dirname, '..');
 var CLIENT = { id: 'example-client', secret: 'example-secret', redirectUri: 'http://localhost:3001/callback' };
 var ALICE = '2f0e5a8c-6a8e-4c5e-9a4e-5a6f1c2b3d01';
+var EMPTY_SECRET_CLIENT = 'legacy-empty-secret';
+var LEGACY_CLIENTS = [
+  { id: 'legacy-plus', secret: 'plus+secret' },
+  { id: 'legacy-percent', secret: 'percent%41secret' },
+  { id: 'legacy-accent', secret: 's\u00e9cret-\u00fcn\u00efcode' },
+  { id: 'legacy-space', secret: 'space secret' }
+];
+var PUBLIC_CLIENT = 'storage-public';
 var LEGACY = {
   accessToken: crypto.randomBytes(20).toString('hex'),
   refreshToken: crypto.randomBytes(20).toString('hex'),
@@ -27,6 +35,7 @@ var CHALLENGE = crypto.createHash('sha256').update(VERIFIER).digest('base64url')
 
 var db;
 var server;
+var checkpoints = {};
 var baseUrl;
 
 function sha256(value) {
@@ -42,27 +51,45 @@ function form(pathname, params, headers) {
   });
 }
 
-function requestToken(params, secret) {
-  var credentials = Buffer.from(CLIENT.id + ':' + (secret || CLIENT.secret)).toString('base64');
-  return form('/oauth/token', params, { authorization: 'Basic ' + credentials }).then(function(response) {
-    return response.json().then(function(body) {
-      return { status: response.status, body: body };
-    });
+function json(response) {
+  return response.json().then(function(body) {
+    return { status: response.status, body: body };
   });
+}
+
+function basic(id, secret) {
+  return 'Basic ' + Buffer.from(id + ':' + secret, 'utf8').toString('base64');
+}
+
+function formEncoded(value) {
+  return new URLSearchParams({ v: value }).toString().slice(2);
+}
+
+function requestToken(params, secret) {
+  return form('/oauth/token', params, { authorization: basic(CLIENT.id, secret || CLIENT.secret) }).then(json);
 }
 
 function getSecret(accessToken) {
   return fetch(baseUrl + '/secret', { headers: { authorization: 'Bearer ' + accessToken } });
 }
 
-function stepZeroDatabase() {
+function stepZeroDatabase(db) {
   var hour = 60 * 60 * 1000;
+  var clients = [{ id: CLIENT.id, secret: CLIENT.secret }, { id: EMPTY_SECRET_CLIENT, secret: '' }].concat(LEGACY_CLIENTS);
   return db.query('DROP TABLE IF EXISTS oauth_tokens, oauth_authorization_codes, oauth_clients, users')
     .then(function() {
       return db.query(fs.readFileSync(path.join(root, 'schema.sql'), 'utf8'));
     })
     .then(function() {
-      return db.query('INSERT INTO oauth_clients (client_id, client_secret, redirect_uri) VALUES ($1, $2, $3)', [CLIENT.id, CLIENT.secret, CLIENT.redirectUri]);
+      return db.query('INSERT INTO oauth_clients (client_id, client_secret, redirect_uri) SELECT unnest($1::text[]), unnest($2::text[]), $3', [
+        clients.map(function(client) {
+          return client.id;
+        }),
+        clients.map(function(client) {
+          return client.secret;
+        }),
+        CLIENT.redirectUri
+      ]);
     })
     .then(function() {
       return db.query('INSERT INTO users (id, username, password) VALUES ($1, $2, $3)', [ALICE, 'alice', 'alice-password']);
@@ -88,10 +115,10 @@ function stepZeroDatabase() {
     });
 }
 
-function issueCode(state) {
+function issueCode(state, clientId) {
   var url = '/oauth/authorize?' + new URLSearchParams({
     response_type: 'code',
-    client_id: CLIENT.id,
+    client_id: clientId || CLIENT.id,
     redirect_uri: CLIENT.redirectUri,
     state: state,
     code_challenge: CHALLENGE,
@@ -118,6 +145,20 @@ function issueCode(state) {
     });
 }
 
+function filesContaining(values) {
+  var tables = ['oauth_clients', 'oauth_tokens', 'oauth_authorization_codes'];
+  return db.query('SELECT c.relname, pg_read_binary_file(pg_relation_filepath(c.oid)) AS bytes FROM pg_class c WHERE c.oid = ANY($1::text[]::regclass[]) OR c.oid IN (SELECT indexrelid FROM pg_index WHERE indrelid = ANY($1::text[]::regclass[]))', [tables])
+    .then(function(result) {
+      return result.rows.filter(function(row) {
+        return values.some(function(value) {
+          return row.bytes.includes(Buffer.from(value, 'utf8'));
+        });
+      }).map(function(row) {
+        return row.relname;
+      }).sort();
+    });
+}
+
 function rowsContaining(value) {
   return db.query("SELECT 'oauth_tokens' AS source FROM oauth_tokens t WHERE strpos(t::text, $1) > 0 UNION ALL SELECT 'oauth_authorization_codes' FROM oauth_authorization_codes c WHERE strpos(c::text, $1) > 0 UNION ALL SELECT 'oauth_clients' FROM oauth_clients c WHERE strpos(c::text, $1) > 0", [value])
     .then(function(result) {
@@ -127,14 +168,43 @@ function rowsContaining(value) {
     });
 }
 
-test.before(function() {
-  db = new pg.Client({ connectionString: process.env.DATABASE_URL });
-  return db.connect()
-    .then(stepZeroDatabase)
-    .then(function() {
-      return migrate(db);
+function requestedCheckpoints() {
+  return db.query("SELECT to_regclass('pg_catalog.pg_stat_checkpointer') IS NOT NULL AS checkpointer")
+    .then(function(result) {
+      return db.query(result.rows[0].checkpointer
+        ? 'SELECT num_requested::bigint AS count FROM pg_stat_checkpointer'
+        : 'SELECT checkpoints_req::bigint AS count FROM pg_stat_bgwriter');
     })
-    .then(function() {
+    .then(function(result) {
+      return Number(result.rows[0].count);
+    });
+}
+
+function migrateOnOwnConnection(prepare) {
+  return db.connect().then(function(client) {
+    return (prepare ? prepare(client) : Promise.resolve())
+      .then(function() {
+        return migrate(client);
+      })
+      .then(function() {
+        client.release();
+      }, function(error) {
+        client.release();
+        throw error;
+      });
+  });
+}
+
+test.before(function() {
+  db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+  return requestedCheckpoints()
+    .then(function(count) {
+      checkpoints.before = count;
+      return migrateOnOwnConnection(stepZeroDatabase);
+    })
+    .then(requestedCheckpoints)
+    .then(function(count) {
+      checkpoints.after = count;
       server = http.createServer();
       return new Promise(function(resolve) {
         server.listen(0, '127.0.0.1', resolve);
@@ -155,7 +225,20 @@ test.after(function() {
   });
 });
 
-test('hashes the client secret, access token and refresh token in place, keeping no plain copy', function() {
+test('leaves no plain-text secret, token or code in the table or index files once the migration has run', function() {
+  var plainText = [CLIENT.secret, LEGACY.accessToken, LEGACY.refreshToken, LEGACY.code].concat(LEGACY_CLIENTS.map(function(client) {
+    return client.secret;
+  }));
+  return filesContaining(plainText).then(function(relations) {
+    assert.deepEqual(relations, []);
+  });
+});
+
+test('runs a CHECKPOINT once the migration has committed', function() {
+  assert.ok(checkpoints.after > checkpoints.before, JSON.stringify(checkpoints));
+});
+
+test('hashes the client secret, access token and refresh token in place, keeping no plain copy in any live row', function() {
   return Promise.all([
     db.query('SELECT client_secret, grants FROM oauth_clients WHERE client_id = $1', [CLIENT.id]),
     db.query('SELECT access_token, refresh_token, family_id IS NOT NULL AS has_family FROM oauth_tokens'),
@@ -189,7 +272,7 @@ test('drops the authorization codes outstanding at the cutover', function() {
 });
 
 test('refuses to apply the migration a second time, leaving the digests as they were', function() {
-  return migrate(db)
+  return migrateOnOwnConnection()
     .then(function() {
       assert.fail('the migration ran twice');
     }, function(error) {
@@ -209,6 +292,70 @@ test('authenticates the migrated client with the secret it had before the cutove
     assert.equal(results[0].body.error, 'invalid_client');
     assert.equal(results[1].body.error, 'invalid_grant');
   });
+});
+
+test('leaves a client that had an empty secret with no grant, so it cannot obtain tokens as a public client', function() {
+  return db.query('SELECT client_secret, grants FROM oauth_clients WHERE client_id = $1', [EMPTY_SECRET_CLIENT])
+    .then(function(result) {
+      assert.deepEqual(result.rows, [{ client_secret: null, grants: [] }]);
+      return Promise.all([
+        form('/oauth/token', { grant_type: 'refresh_token', refresh_token: LEGACY.refreshToken, client_id: EMPTY_SECRET_CLIENT }).then(json),
+        form('/oauth/token', { grant_type: 'client_credentials' }, { authorization: basic(EMPTY_SECRET_CLIENT, '') }).then(json)
+      ]);
+    })
+    .then(function(results) {
+      assert.deepEqual(results.map(function(result) {
+        return [result.body.error, result.body.access_token];
+      }), [['unauthorized_client', undefined], ['invalid_client', undefined]]);
+    });
+});
+
+test('authenticates a secret with +, % or non-ASCII characters over Basic only when it is form-encoded first', function() {
+  return Promise.all(LEGACY_CLIENTS.map(function(client) {
+    var params = { grant_type: 'refresh_token', refresh_token: 'not-a-token' };
+    return Promise.all([
+      form('/oauth/token', params, { authorization: basic(client.id, client.secret) }).then(json),
+      form('/oauth/token', params, { authorization: basic(client.id, formEncoded(client.secret)) }).then(json),
+      form('/oauth/token', Object.assign({ client_id: client.id, client_secret: client.secret }, params)).then(json)
+    ]).then(function(results) {
+      return [client.id].concat(results.map(function(result) {
+        return result.body.error;
+      }));
+    });
+  })).then(function(outcomes) {
+    assert.deepEqual(outcomes, [
+      ['legacy-plus', 'invalid_client', 'invalid_grant', 'invalid_grant'],
+      ['legacy-percent', 'invalid_client', 'invalid_grant', 'invalid_grant'],
+      ['legacy-accent', 'invalid_client', 'invalid_grant', 'invalid_grant'],
+      ['legacy-space', 'invalid_grant', 'invalid_grant', 'invalid_grant']
+    ]);
+  });
+});
+
+test('answers introspection only for the confidential client a token was issued to, never for a public client', function() {
+  return db.query("INSERT INTO oauth_clients (client_id, client_secret, redirect_uri, grants) VALUES ($1, NULL, $2, '{authorization_code,refresh_token}')", [PUBLIC_CLIENT, CLIENT.redirectUri])
+    .then(function() {
+      return issueCode('public', PUBLIC_CLIENT);
+    })
+    .then(function(code) {
+      return form('/oauth/token', { grant_type: 'authorization_code', code: code, redirect_uri: CLIENT.redirectUri, code_verifier: VERIFIER, client_id: PUBLIC_CLIENT }).then(json);
+    })
+    .then(function(issued) {
+      assert.equal(issued.status, 200);
+      return Promise.all([
+        form('/oauth/introspect', { token: LEGACY.accessToken }, { authorization: basic(CLIENT.id, CLIENT.secret) }).then(json),
+        form('/oauth/introspect', { token: LEGACY.accessToken, client_id: PUBLIC_CLIENT }).then(json),
+        form('/oauth/introspect', { token: issued.body.access_token, client_id: PUBLIC_CLIENT }).then(json)
+      ]);
+    })
+    .then(function(results) {
+      assert.equal(results[0].status, 200);
+      assert.equal(results[0].body.active, true);
+      assert.equal(results[0].body.sub, ALICE);
+      assert.deepEqual(results.slice(1).map(function(result) {
+        return [result.status, result.body];
+      }), [[200, { active: false }], [200, { active: false }]]);
+    });
 });
 
 test('honours an access token issued before the cutover, then refreshes its refresh token into new tokens once', function() {
