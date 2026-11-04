@@ -174,3 +174,11 @@ module.exports.revokeAuthorizationCode = function(code) {
       return result.rowCount > 0;
     });
 };
+
+/**
+ * Close the database pool (used by the tests).
+ */
+
+module.exports.close = function() {
+  return pg.end();
+};
