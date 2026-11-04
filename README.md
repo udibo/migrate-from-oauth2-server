@@ -96,6 +96,14 @@ their password into apps other than the site that owns it. Step 1 offers:
   rotation already replaced revokes the whole rotation family, so a stolen
   refresh token and the legitimate client cannot both keep refreshing.
 
+### Introspection
+
+`POST /oauth/introspect` answers only a confidential client asking about a
+token issued to it. Any other caller, including a public client, which
+authenticates with its `client_id` alone, gets `{"active":false}`. The
+server's `canIntrospectToken` option sets that policy; without one, any client
+could read any token's subject, scope and expiry.
+
 ### Consent
 
 Step 0's consent page stays. The authorize endpoint calls `handleConsent`.
@@ -116,8 +124,10 @@ the consent page. Machine tokens get no default scope.
 
 - **Client secrets, access tokens, refresh tokens and authorization codes are
   stored as SHA-256 hex digests**, and every lookup hashes what was presented.
-  They are random values, not passwords, so an unsalted fast hash is enough to
-  keep a database read from yielding working credentials. The PKCE
+  They are random values, not passwords, so an unsalted fast hash is enough:
+  reading the live tables after the cutover yields digests, not working
+  credentials. Copies made before the cutover are another matter; see
+  [what the tables no longer hold](#what-the-tables-no-longer-hold). The PKCE
   `code_verifier` is kept as the SHA-256 digest the package passes in.
 - **User passwords are still stored and compared as plain text.** Step 1 does
   not change them. Step 3 replaces them when it imports the users.
@@ -139,17 +149,59 @@ database afterwards. Switch over with a short stop, not a rolling deploy:
 1. Clients that use the password grant need the authorization code flow, or
    client credentials, before the cutover. Every client must now send `state`
    and a PKCE challenge on `/oauth/authorize`.
-2. Back up the database. Check that no two `oauth_clients` rows share a
-   `client_id`. Step 0's key allowed that, and the migration stops if it finds
-   them.
-3. Stop step 0.
-4. Run `npm run db:migrate` with `DATABASE_URL` set. It applies the migration
-   in one transaction, and refuses to run on a database it has already
-   migrated.
-5. Start step 1, with `ISSUER` set to the site's origin.
+2. Find the clients whose credentials change meaning. Run this before the
+   migration, while the secrets are still readable; afterwards only their
+   digests are left:
+
+   ```sql
+   SELECT client_id, client_secret = '' AS empty_secret
+   FROM oauth_clients
+   WHERE client_secret = '' OR client_id || client_secret ~ '[+%]|[^[:ascii:]]';
+   ```
+
+   A client with an empty secret could not get tokens from step 0. The
+   migration keeps it unable to: it becomes a client with no secret and no
+   grants. Give it a secret, or its grants, if it should work.
+
+   Over HTTP Basic, step 1 form-decodes the client id and secret, as RFC 6749
+   §2.3.1 specifies, and step 0 did not. A client whose id or secret contains
+   `+`, `%` or a character outside ASCII must form-encode them before
+   base64-encoding them (`+` as `%2B`, `%` as `%25`, `é` as `%C3%A9`), or send
+   them as `client_id` and `client_secret` in the form body. Spaces still work
+   as they are.
+3. Check that no two `oauth_clients` rows share a `client_id`. Step 0's key
+   allowed that, and the migration stops if it finds them.
+4. Stop step 0, then back up the database.
+5. Run `npm run db:migrate` with `DATABASE_URL` set, as the tables' owner. It
+   applies the migration in one transaction, and refuses to run on a database
+   it has already migrated. It then rewrites the three OAuth tables with
+   `VACUUM FULL` and runs `CHECKPOINT`, which needs a superuser or the
+   `pg_checkpoint` role. When the role may not, it says so; run `CHECKPOINT`
+   yourself as one.
+6. Start step 1, with `ISSUER` set to the site's origin.
 
 To roll back, stop step 1 and restore the backup. That loses every token
-issued after the cutover.
+issued after the cutover, and brings back every secret and token in plain
+text.
+
+#### What the tables no longer hold
+
+The migration's `UPDATE` and `DELETE` leave the old row versions, which hold
+the plain-text client secrets, tokens and codes, in the table and index files
+until they are rewritten. That is why `db:migrate` runs `VACUUM FULL` and
+`CHECKPOINT` after it commits. Plain text can still survive outside the live
+files:
+
+- **The backup taken at the cutover, WAL archives and base backups** hold
+  every client secret, access token, refresh token and outstanding code in
+  plain text. Treat them as live credentials while they exist: their refresh
+  tokens work for as long as they would have before the cutover, two weeks by
+  default. Destroy them when the rollback window closes.
+- **WAL segments** written before the checkpoint keep the plain text until
+  PostgreSQL recycles and overwrites them. The files `VACUUM FULL` replaced
+  are deleted, but the storage under them is not wiped.
+- Where that exposure matters, rotate the client secrets after the cutover,
+  and revoke the refresh tokens issued before it.
 
 What the cutover does to what is already outstanding:
 
@@ -158,7 +210,8 @@ What the cutover does to what is already outstanding:
 | Access tokens | Keep working until they expire. The migration hashes them in place. |
 | Refresh tokens | Keep working until they expire. The first refresh issues new tokens in a rotation family of their own, and ends the old access token. |
 | Authorization codes | Deleted. They expire after five minutes and were issued without PKCE. A sign-in in progress fails at the code exchange with `invalid_grant`, and the user starts it again. |
-| Client secrets | Unchanged for the clients. The migration stores their digests. |
+| Client secrets | The same secrets keep working. The migration stores their digests. Over HTTP Basic, one with `+`, `%` or non-ASCII characters must now be form-encoded first (step 2 above). |
+| Clients with an empty secret | Still cannot get tokens. They become clients with no secret and no grants. |
 | Login sessions | Lost when step 0 stops, since `express-session` keeps them in memory. Users sign in again the next time they are asked to approve a client. Tokens are unaffected. |
 
 `access_token_expires_on`, `refresh_token_expires_on` and `expires_at` stay

@@ -22,7 +22,10 @@ UPDATE oauth_clients SET
     WHEN client_secret = '' THEN NULL
     ELSE encode(sha256(convert_to(client_secret, 'UTF8')), 'hex')
   END,
-  grants = '{authorization_code,refresh_token}';
+  grants = CASE
+    WHEN client_secret = '' THEN '{}'::text[]
+    ELSE '{authorization_code,refresh_token}'::text[]
+  END;
 
 DELETE FROM oauth_authorization_codes;
 ALTER TABLE oauth_authorization_codes
