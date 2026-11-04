@@ -6,7 +6,9 @@
   "license": "MIT",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "db:setup": "node scripts/setup-db.js",
+    "test": "node --test"
   },
   "engines": {
     "node": ">=22"
