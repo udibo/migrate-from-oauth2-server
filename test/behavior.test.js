@@ -655,3 +655,43 @@ test('uses a recorded consent once', function() {
       assert.equal(response.status, 200);
     });
 });
+
+test('shows the consent page again, issuing no code, when the authorization request is reopened without consent', function() {
+  var url = authorizeUrl('reopened');
+  var cookie;
+
+  return signedInAt(url)
+    .then(function(signedIn) {
+      cookie = signedIn;
+      return fetch(baseUrl + url, { redirect: 'manual', headers: { cookie: cookie } });
+    })
+    .then(function(response) {
+      assert.equal(response.status, 200);
+      return fetch(baseUrl + url, { redirect: 'manual', headers: { cookie: cookie } });
+    })
+    .then(function(response) {
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('location'), null);
+      return response.text();
+    })
+    .then(function(html) {
+      assert.match(html, /Allow example-client to access your account\?/);
+    });
+});
+
+function introspect(token, client) {
+  return post('/oauth/introspect', { token: token }, { authorization: clientAuthorization(null, client) }).then(json);
+}
+
+test('answers introspection only for the confidential client a token was issued to', function() {
+  return userToken().then(function(token) {
+    return Promise.all([introspect(token.access_token), introspect(token.access_token, MACHINE)])
+      .then(function(results) {
+        assert.equal(results[0].status, 200);
+        assert.equal(results[0].body.active, true);
+        assert.equal(results[0].body.client_id, CLIENT.id);
+        assert.equal(results[1].status, 200);
+        assert.deepEqual(results[1].body, { active: false });
+      });
+  });
+});

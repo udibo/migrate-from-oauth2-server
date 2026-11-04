@@ -76,6 +76,9 @@ var oauth = new ExpressAuthorizationServer({
       introspectionEndpoint: issuer + '/oauth/introspect'
     };
   },
+  canIntrospectToken: function(client, token) {
+    return client.confidential === true && client.id === token.client.id;
+  },
   grants: {
     authorization_code: new grants.AuthorizationCodeGrant({ resolve: grantServices }),
     refresh_token: new grants.RefreshTokenGrant({ resolve: grantServices }),
