@@ -11,7 +11,7 @@ that step changes.
 | Tag | What the app runs on |
 | --- | --- |
 | `step-0-upstream` | The upstream example, fixed only as far as it needs to run |
-| `step-1-udibo-package` | `@udibo/oauth2` as its own authorization and resource server _(not yet published)_ |
+| `step-1-udibo-package` | `@udibo/oauth2` as its own authorization and resource server _(not yet tagged)_ |
 | `step-2-udibo-idp` | Udibo's hosted identity service _(not yet published)_ |
 | `step-3-user-import` | Users imported into Udibo, clients re-registered _(not yet published)_ |
 
@@ -55,50 +55,253 @@ defends the consent form only; nothing defends the login form), and sessions liv
 
 Do not deploy step 0.
 
+## Step 1: `@udibo/oauth2` as the authorization and resource server
+
+Step 1 keeps Express, the upstream file layout, the users, the clients and the
+login page, and replaces `express-oauth-server` and `oauth2-server` with
+[`@udibo/oauth2`](https://github.com/udibo/oauth2):
+
+- `index.js` mounts `ExpressAuthorizationServer`'s `routes()` at `/oauth`,
+  before the body parsers, because the endpoints read the raw form themselves.
+  `/secret` sits behind `ExpressResourceServer`'s `protect()`.
+- `model.js` holds Postgres implementations of the package's service
+  interfaces, over the same four tables.
+- `migrations/001-udibo-oauth2.sql` takes a step-0 database to step 1.
+  `npm run db:setup` applies it after `schema.sql`, which is still upstream's,
+  so a fresh database is step 0 plus the migration.
+
+The app stays CommonJS. It loads the package, which is ESM only, with
+`require()`, and that is why it needs Node.js 22.12 or later.
+
+**Step 1 needs a `@udibo/oauth2` release that ships the Express adapter**
+(`@udibo/oauth2/express/*`, from udibo/oauth2#170). The lockfile still pins
+0.44.0, which does not have it, so `npm ci` alone does not run step 1, and
+CI stays red, until that release is out and the version is bumped.
+
+### Grants
+
+The password grant is gone. [RFC 9700 §2.4](https://www.rfc-editor.org/rfc/rfc9700#section-2.4)
+says it MUST NOT be used: it hands the user's password to the client, it
+cannot carry a second factor or a consent step, and it trains users to type
+their password into apps other than the site that owns it. Step 1 offers:
+
+- **Users:** the authorization code grant, with PKCE (S256) required of every
+  client, confidential ones included, and `state` required on every request.
+  The seeded `example-client` is confidential, so it still authenticates with
+  its secret when it exchanges a code.
+- **Machine clients:** client credentials, for a confidential client only. The
+  seed adds `example-machine` / `example-machine-secret`, which may use
+  nothing else. Its tokens carry no user and get no refresh token.
+- **Refresh:** every refresh rotates the refresh token. Presenting a token that
+  rotation already replaced revokes the whole rotation family, so a stolen
+  refresh token and the legitimate client cannot both keep refreshing.
+
+### Consent
+
+Step 0's consent page stays. The authorize endpoint calls `handleConsent`.
+When the session holds no approval for this request, that renders the page,
+and the page posts to `/oauth/consent`. That route records a one-time approval
+in the session, bound to the signed-in user, the client, the scope and the
+exact authorize URL, and sends the browser back to that URL. On the second
+visit `handleConsent` consumes the approval. The decision is never read from
+the authorize URL's query, because the client builds that URL.
+
+An authorization request that names no scope is given the default scope
+`account` ([RFC 6749 §3.3](https://www.rfc-editor.org/rfc/rfc6749#section-3.3)).
+The package calls the consent handler only when a scope is being granted, so
+without a default, a request that leaves out `scope` would get a code without
+the consent page. Machine tokens get no default scope.
+
+### What is stored
+
+- **Client secrets, access tokens, refresh tokens and authorization codes are
+  stored as SHA-256 hex digests**, and every lookup hashes what was presented.
+  They are random values, not passwords, so an unsalted fast hash is enough to
+  keep a database read from yielding working credentials. The PKCE
+  `code_verifier` is kept as the SHA-256 digest the package passes in.
+- **User passwords are still stored and compared as plain text.** Step 1 does
+  not change them. Step 3 replaces them when it imports the users.
+- One `oauth_tokens` row holds a grant's access token and its refresh token, as
+  in step 0. Revoking either one ends the row. A revoked row is kept, marked
+  `revoked_at`, so a replayed refresh token can be recognised. `family_id`
+  groups a chain of rotations, and `rotated_at` marks a row that a refresh
+  replaced.
+- `oauth_clients` is keyed by `client_id` alone. It gains `grants`, and
+  `user_id` for a client whose client-credentials tokens act for a user of
+  their own (a service account); leave that `NULL`. A client with no secret is
+  public. Its `redirect_uri` stays a single URI.
+
+### The cutover
+
+The migration rewrites secrets and tokens in place, so step 0 cannot read the
+database afterwards. Switch over with a short stop, not a rolling deploy:
+
+1. Clients that use the password grant need the authorization code flow, or
+   client credentials, before the cutover. Every client must now send `state`
+   and a PKCE challenge on `/oauth/authorize`.
+2. Back up the database. Check that no two `oauth_clients` rows share a
+   `client_id`. Step 0's key allowed that, and the migration stops if it finds
+   them.
+3. Stop step 0.
+4. Run `npm run db:migrate` with `DATABASE_URL` set. It applies the migration
+   in one transaction, and refuses to run on a database it has already
+   migrated.
+5. Start step 1, with `ISSUER` set to the site's origin.
+
+To roll back, stop step 1 and restore the backup. That loses every token
+issued after the cutover.
+
+What the cutover does to what is already outstanding:
+
+| Outstanding at the cutover | What happens |
+| --- | --- |
+| Access tokens | Keep working until they expire. The migration hashes them in place. |
+| Refresh tokens | Keep working until they expire. The first refresh issues new tokens in a rotation family of their own, and ends the old access token. |
+| Authorization codes | Deleted. They expire after five minutes and were issued without PKCE. A sign-in in progress fails at the code exchange with `invalid_grant`, and the user starts it again. |
+| Client secrets | Unchanged for the clients. The migration stores their digests. |
+| Login sessions | Lost when step 0 stops, since `express-session` keeps them in memory. Users sign in again the next time they are asked to approve a client. Tokens are unaffected. |
+
+`access_token_expires_on`, `refresh_token_expires_on` and `expires_at` stay
+`timestamp without time zone`, holding local time as `oauth2-server` wrote
+them, so run step 1 in the same time zone as step 0. The columns the migration
+adds use `timestamp with time zone`.
+
+### From the `oauth2-server` model to `@udibo/oauth2`
+
+Each `oauth2-server` model method, and what does its job in step 1. The token
+methods live on `PostgresTokenService`, which extends `AbstractTokenService`.
+The code methods live on `PostgresAuthorizationCodeService`, which extends
+`AbstractAuthorizationCodeService`. The client methods live on
+`PostgresClientService`, which implements `ClientServiceInterface`.
+
+| `oauth2-server` model method | `@udibo/oauth2` equivalent | Notes |
+| --- | --- | --- |
+| `getAccessToken(bearerToken)` | `TokenReaderInterface.getToken(accessToken)` | What `protect()` calls. Returns `undefined` for a revoked token. The resource server checks the expiry itself. |
+| `getClient(clientId, clientSecret)` | `ClientServiceInterface.get(id)` and `getAuthenticated(id, secret)` | One method became two: `get` looks up a client with no credential, as `/authorize` does. `getAuthenticated` checks one: a confidential client only with its correct secret, and a public client only when it presents none. |
+| `getRefreshToken(refreshToken)` | `getRefreshToken(refreshToken)` | Returns live tokens only, with `familyId`. Revoked and rotated-out tokens come from `getRevokedRefreshToken`. |
+| `getUser(username, password)` | No equivalent | Only the password grant used it, and step 1 removes that grant. The login page uses `PostgresUserService.getAuthenticated`, and `authenticateUser` uses its `get(id)`. |
+| `saveToken(token, client, user)` | `save(token)`, `exchangeCode(code, token)`, `rotate(current, next)` | `save` stores a first issuance, such as a client-credentials token. The code grant calls `exchangeCode`, which claims the code and stores the token in one transaction. The refresh grant calls `rotate`. |
+| `revokeToken(token)` | `rotate(current, next)` for a refresh, and `revoke(token, hint)` for revocation | `oauth2-server` called `revokeToken` to spend the old refresh token before saving the new one. `rotate` does both in one transaction, holding a lock on the rotation family. `revoke` serves `POST /oauth/revoke` (RFC 7009), which `oauth2-server` 3.0 does not have. |
+| `saveAuthorizationCode(code, client, user)` | `AuthorizationCodeServiceInterface.save(authorizationCode)` | Also stores the PKCE challenge and method, scope and nonce. |
+| `getAuthorizationCode(authorizationCode)` | `get(code)` | |
+| `revokeAuthorizationCode(code)` | `revoke(code)`, or `exchangeCode` on the token service | It must answer `true` only for the call that removed a live code, which `DELETE … WHERE` gives. The code grant uses `exchangeCode` when the token service has it. |
+| `validateScope(user, client, scope)` (optional, step 0 had none) | `acceptedScope(client, user, scope)` | Step 1 uses it to apply the default scope. |
+| `verifyScope(token, scope)` (optional, step 0 had none) | `protect(requiredScope)` or `requireScope(scope)` | Scope is checked in middleware, not in the store. |
+| `generateAccessToken`, `generateRefreshToken`, `generateAuthorizationCode` (optional, step 0 had none) | `generateAccessToken`, `generateRefreshToken`, `generateCode` | The abstract services' defaults (`crypto.randomUUID()`) are used. |
+| `getUserFromClient(client)` (client credentials, step 0 had none) | `ClientServiceInterface.getUser(client)` | Resolves `oauth_clients.user_id`. Usually `NULL`, which gives a token with no user. |
+| — | `revokeCode(code, client, codeVerifierHash)` | New. When a spent code is presented again, it revokes what the code issued, and every rotation of it (RFC 6819 §4.4.1.1). It does so only for the client the code was issued to, presenting the verifier that redeemed it. |
+| — | `getRevokedRefreshToken(refreshToken)` and `revokeFamily(familyId)` | New. Together they turn on refresh-token reuse detection. |
+
+### Protocol changes the behaviour tests record
+
+The step-0 behaviour tests still pass. Each one changed only where the
+protocol changed on purpose:
+
+| Test | Change | Why |
+| --- | --- | --- |
+| Tokens for every test that needs one | Come from the authorization code flow instead of the password grant. | The password grant is removed. |
+| Issues bearer tokens for a user's password | Now for a user's authorization code. | Same. |
+| Refuses a wrong password (token endpoint) | Now refuses the password grant, with the right or a wrong password, as `unsupported_grant_type`. | Same. |
+| Refuses a wrong client secret with 401 | Sends a `refresh_token` request instead of a `password` one. The 401 `invalid_client` is unchanged. | Same. |
+| Every authorization request | Carries an S256 `code_challenge`, and every code exchange carries its `code_verifier`. | PKCE is required. |
+| The consent flow | The form posts to `/oauth/consent`, read from the page. The browser then returns to the authorize URL, which redirects with the code. | The decision is recorded server-side, not posted to the authorize endpoint. |
+| Refuses consent from a signed-out user | Posts to `/oauth/consent`. | Same. |
+| Redirects consent with state and a code | Also checks the callback's `iss`. | RFC 9207 issuer identification. |
+| Refuses a code exchanged with a different redirect URI | Expects `invalid_grant` instead of `invalid_request`. | RFC 6749 §5.2 makes a mismatched `redirect_uri` `invalid_grant`. |
+
+The tests added in step 1 cover PKCE and `state`, rotation and reuse
+detection, client credentials, revocation and consent. `test/storage.test.js`
+builds a database as step 0 left it, migrates it, and checks the tokens issued
+before the cutover and what is kept at rest.
+
+### What step 1 still keeps
+
+`oauth2-server`'s advisories leave with it; `npm audit` reports none at step 1.
+What remains:
+
+- **Plain-text passwords**, until step 3.
+- **The login form carries no CSRF token.** Consent is posted with a
+  per-request id from the session, behind the `SameSite=Lax` cookie.
+- **Sessions live in `express-session`'s in-memory store.**
+
+Do not deploy step 1 without fixing those.
+
 ## Run it
 
-Requirements: Node.js 22 or later and PostgreSQL 13 or later.
+Requirements: Node.js 22.12 or later, PostgreSQL 13 or later, and a
+`@udibo/oauth2` that ships the Express adapter (see step 1 above).
 
 ```sh
 npm ci
 export DATABASE_URL=postgres://postgres:postgres@localhost:5432/migrate_example
-npm run db:setup   # drops and recreates the example's tables, then seeds them
+npm run db:setup   # drops and recreates the example's tables, migrates and seeds them
 npm start          # http://localhost:3000
 ```
 
-Request a token with the seeded client and user:
+To move an existing step-0 database instead, run `npm run db:migrate` and
+follow [the cutover](#the-cutover).
+
+A machine client gets a token for its own credentials:
 
 ```sh
-curl -u example-client:example-secret \
-  -d 'grant_type=password&username=alice&password=alice-password' \
+curl -u example-machine:example-machine-secret \
+  -d grant_type=client_credentials \
   http://localhost:3000/oauth/token
 ```
 
-Then call `GET /secret` with `Authorization: Bearer <access_token>`. To try the
-authorization-code flow, open
-`http://localhost:3000/oauth/authorize?response_type=code&client_id=example-client&redirect_uri=http://localhost:3001/callback&state=xyz`,
-sign in as `alice` / `alice-password`, and allow access; the browser lands on
-the (unserved) callback URL with a `code` to exchange at `/oauth/token`.
+Then call `GET /secret` with `Authorization: Bearer <access_token>`.
 
-Set `SESSION_SECRET` to anything other than its development default outside a
-local run. `ACCESS_TOKEN_LIFETIME`, `REFRESH_TOKEN_LIFETIME` and
-`AUTHORIZATION_CODE_LIFETIME` (seconds) override `oauth2-server`'s defaults of
-one hour, two weeks and five minutes.
+For a user's token, make a PKCE verifier and its challenge:
+
+```sh
+node -e "const c = require('node:crypto'); const v = c.randomBytes(32).toString('base64url'); console.log(v, c.createHash('sha256').update(v).digest('base64url'))"
+```
+
+Open
+`http://localhost:3000/oauth/authorize?response_type=code&client_id=example-client&redirect_uri=http://localhost:3001/callback&state=xyz&code_challenge=<challenge>&code_challenge_method=S256`,
+sign in as `alice` / `alice-password`, and allow access. The browser lands on
+the unserved callback URL with a `code`. Exchange it, with the verifier, within
+five minutes:
+
+```sh
+curl -u example-client:example-secret \
+  -d grant_type=authorization_code -d code=<code> \
+  -d redirect_uri=http://localhost:3001/callback -d code_verifier=<verifier> \
+  http://localhost:3000/oauth/token
+```
+
+The response carries a refresh token. Exchange it with
+`grant_type=refresh_token&refresh_token=<refresh_token>`, and revoke a token
+with `POST /oauth/revoke` and `token=<token>`, both with the same client
+credentials. The server describes itself at
+`/.well-known/oauth-authorization-server`.
+
+Set `ISSUER` to the site's origin (default `http://localhost:3000`). The
+server puts it in that document and, as `iss`, on every authorization
+response. Set `SESSION_SECRET` to anything other than its development default
+outside a local run. `ACCESS_TOKEN_LIFETIME`, `REFRESH_TOKEN_LIFETIME` and
+`AUTHORIZATION_CODE_LIFETIME` (seconds) still default to one hour, two weeks
+and five minutes.
 
 ## Test
 
 ```sh
-DATABASE_URL=postgres://postgres:postgres@localhost:5432/migrate_example npm test
+export DATABASE_URL=postgres://postgres:postgres@localhost:5432/migrate_example
+npm test                # the behaviour and cutover tests (node:test)
+npm run test:contract   # the stores, through @udibo/oauth2's contract suites (Vitest)
 ```
 
-The tests drop and recreate the example's tables in that database first, and
-set every lifetime to three seconds so one test can wait them out.
+Both drop and recreate the example's tables in that database, so run them one
+at a time, never side by side. `npm test` sets every lifetime to three seconds
+so one test can wait them out. `npm run test:contract` empties the tables for
+every case, and seeds them again when it finishes.
 
 ## Tested with
 
 | Step | Node.js | PostgreSQL | `@udibo/oauth2` | Last run |
 | --- | --- | --- | --- | --- |
 | `step-0-upstream` | 22 and 24 (CI), 26 (local) | 17 (CI), 18 (local) | — | 2026-11-03 |
+| `step-1-udibo-package` | 26 (local) | 18 (local) | 0.44.0 plus the unreleased Express adapter (udibo/oauth2#170 at `a9c6e58`) | 2026-11-04 |
 
 ## The upstream example's README
 
