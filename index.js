@@ -14,6 +14,12 @@ var model = require('./model');
 // Create an Express application.
 var app = express();
 
+// Read a token lifetime in seconds from the environment.
+function lifetime(value, fallback) {
+  var seconds = Number(value);
+  return seconds > 0 ? seconds : fallback;
+}
+
 // Return a path on this site, or nothing for a value that would leave it.
 function localPath(value) {
   var placeholder = 'http://local.invalid';
@@ -25,7 +31,12 @@ function localPath(value) {
     return;
   }
 
-  return url.origin === placeholder ? url.pathname + url.search : undefined;
+  // Dot segments can normalize to a protocol-relative path such as //host.
+  if (url.origin !== placeholder || url.pathname.charAt(1) === '/') {
+    return;
+  }
+
+  return url.pathname + url.search;
 }
 
 // Add body parser.
@@ -36,12 +47,16 @@ app.use(bodyParser.urlencoded({ extended: false }));
 app.use(session({
   secret: process.env.SESSION_SECRET || 'development-only-secret',
   resave: false,
-  saveUninitialized: false
+  saveUninitialized: false,
+  cookie: { httpOnly: true, sameSite: 'lax' }
 }));
 
 // Add OAuth server.
 app.oauth = new oauthServer({
-  model: model
+  model: model,
+  accessTokenLifetime: lifetime(process.env.ACCESS_TOKEN_LIFETIME, 60 * 60),
+  refreshTokenLifetime: lifetime(process.env.REFRESH_TOKEN_LIFETIME, 60 * 60 * 24 * 14),
+  authorizationCodeLifetime: lifetime(process.env.AUTHORIZATION_CODE_LIFETIME, 5 * 60)
 });
 
 // Post token.
@@ -97,10 +112,17 @@ app.post('/login', function(req, res, next) {
       });
     }
 
-    req.session.user = { id: user.id };
+    // Start a new session at sign-in so an earlier session id cannot be reused.
+    return req.session.regenerate(function(error) {
+      if (error) {
+        return next(error);
+      }
 
-    // Successful logins should send the user back to /oauth/authorize.
-    return res.redirect(localPath(req.body.redirect) || '/home');
+      req.session.user = { id: user.id };
+
+      // Successful logins should send the user back to /oauth/authorize.
+      return res.redirect(localPath(req.body.redirect) || '/home');
+    });
   }).catch(next);
 });
 
