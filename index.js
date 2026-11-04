@@ -4,8 +4,11 @@
  */
 
 var bodyParser = require('body-parser');
+var crypto = require('node:crypto');
 var express = require('express');
-var oauthServer = require('express-oauth-server');
+var ExpressAuthorizationServer = require('@udibo/oauth2/express/authorization-server').ExpressAuthorizationServer;
+var ExpressResourceServer = require('@udibo/oauth2/express/resource-server').ExpressResourceServer;
+var grants = require('@udibo/oauth2/server/authorization');
 var render = require('co-views')('views', { map: { html: 'ejs' } });
 var session = require('express-session');
 var util = require('util');
@@ -39,9 +42,52 @@ function localPath(value) {
   return url.pathname + url.search;
 }
 
-// Add body parser.
-app.use(bodyParser.json());
-app.use(bodyParser.urlencoded({ extended: false }));
+function loginRedirect(returnTo) {
+  return new Response(null, {
+    status: 302,
+    headers: { location: util.format('/login?redirect=%s', encodeURIComponent(returnTo)) }
+  });
+}
+
+var issuer = process.env.ISSUER || 'http://localhost:3000';
+var clientService = new model.PostgresClientService();
+var userService = new model.PostgresUserService();
+var tokenService = new model.PostgresTokenService({
+  accessTokenLifetime: lifetime(process.env.ACCESS_TOKEN_LIFETIME, 60 * 60),
+  refreshTokenLifetime: lifetime(process.env.REFRESH_TOKEN_LIFETIME, 60 * 60 * 24 * 14),
+  defaultScope: 'account'
+});
+var authorizationCodeService = new model.PostgresAuthorizationCodeService({
+  lifetime: lifetime(process.env.AUTHORIZATION_CODE_LIFETIME, 5 * 60)
+});
+
+function grantServices() {
+  return { clientService: clientService, tokenService: tokenService, authorizationCodeService: authorizationCodeService };
+}
+
+var oauth = new ExpressAuthorizationServer({
+  resolve: function() {
+    return {
+      services: { clientService: clientService, tokenService: tokenService },
+      issuer: issuer,
+      authorizationEndpoint: issuer + '/oauth/authorize',
+      tokenEndpoint: issuer + '/oauth/token',
+      revocationEndpoint: issuer + '/oauth/revoke',
+      introspectionEndpoint: issuer + '/oauth/introspect'
+    };
+  },
+  grants: {
+    authorization_code: new grants.AuthorizationCodeGrant({ resolve: grantServices }),
+    refresh_token: new grants.RefreshTokenGrant({ resolve: grantServices }),
+    client_credentials: new grants.ClientCredentialsGrant({ resolve: grantServices })
+  }
+});
+
+var resource = new ExpressResourceServer({
+  resolve: function() {
+    return { services: { tokenService: tokenService } };
+  }
+});
 
 // Remember the signed-in user between the login and consent pages.
 app.use(session({
@@ -51,45 +97,61 @@ app.use(session({
   cookie: { httpOnly: true, sameSite: 'lax' }
 }));
 
-// Add OAuth server.
-app.oauth = new oauthServer({
-  model: model,
-  accessTokenLifetime: lifetime(process.env.ACCESS_TOKEN_LIFETIME, 60 * 60),
-  refreshTokenLifetime: lifetime(process.env.REFRESH_TOKEN_LIFETIME, 60 * 60 * 24 * 14),
-  authorizationCodeLifetime: lifetime(process.env.AUTHORIZATION_CODE_LIFETIME, 5 * 60)
-});
+app.use('/oauth', oauth.routes({
+  authenticateUser: function(req) {
+    var signedIn = req.session.user;
+    return (signedIn ? userService.get(signedIn.id) : Promise.resolve()).then(function(user) {
+      return user ? { user: user } : loginRedirect(req.originalUrl);
+    });
+  },
+  handleConsent: function(req, res, client, requestedScope, user) {
+    var scope = requestedScope ? requestedScope.toString() : '';
+    var pending = req.session.consent;
 
-// Post token.
-app.post('/oauth/token', app.oauth.token());
-
-// Get authorization.
-app.get('/oauth/authorize', function(req, res, next) {
-  // Redirect anonymous users to login page.
-  if (!req.session.user) {
-    return res.redirect(util.format('/login?redirect=%s', encodeURIComponent(req.originalUrl)));
-  }
-
-  return render('authorize', {
-    query: req.query
-  }).then(function(html) {
-    res.send(html);
-  }, next);
-});
-
-// Post authorization.
-app.post('/oauth/authorize', function(req, res, next) {
-  // Redirect anonymous users to login page.
-  if (!req.session.user) {
-    return res.redirect(util.format('/login?redirect=%s', encodeURIComponent(req.originalUrl)));
-  }
-
-  return app.oauth.authorize({
-    authenticateHandler: {
-      handle: function(req) {
-        return req.session.user;
-      }
+    if (pending && pending.approved && pending.userId === user.id && pending.clientId === client.id &&
+        pending.scope === scope && pending.returnTo === req.originalUrl) {
+      delete req.session.consent;
+      return Promise.resolve({ approved: true });
     }
-  })(req, res, next);
+
+    req.session.consent = {
+      id: crypto.randomUUID(),
+      userId: user.id,
+      clientId: client.id,
+      scope: scope,
+      returnTo: req.originalUrl,
+      approved: false
+    };
+
+    return render('authorize', {
+      clientId: client.id,
+      requestedScope: scope,
+      consent: req.session.consent.id
+    }).then(function(html) {
+      return new Response(html, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+    });
+  }
+}));
+
+app.get('/.well-known/oauth-authorization-server', oauth.metadataHandler());
+
+// Add body parser.
+app.use(bodyParser.json());
+app.use(bodyParser.urlencoded({ extended: false }));
+
+app.post('/oauth/consent', function(req, res) {
+  var pending = req.session.consent;
+
+  if (!req.session.user) {
+    return res.redirect('/login');
+  }
+
+  if (!pending || pending.id !== req.body.consent || pending.userId !== req.session.user.id) {
+    return res.status(400).send('This consent request has expired. Start again from the application.');
+  }
+
+  pending.approved = true;
+  return res.redirect(pending.returnTo);
 });
 
 // Get login.
@@ -103,7 +165,7 @@ app.get('/login', function(req, res, next) {
 
 // Post login.
 app.post('/login', function(req, res, next) {
-  return model.getUser(req.body.username, req.body.password).then(function(user) {
+  return userService.getAuthenticated(req.body.username, req.body.password).then(function(user) {
     if (!user) {
       return render('login', {
         redirect: req.body.redirect
@@ -127,7 +189,7 @@ app.post('/login', function(req, res, next) {
 });
 
 // Get secret.
-app.get('/secret', app.oauth.authenticate(), function(req, res) {
+app.get('/secret', resource.protect(), function(req, res) {
   // Will require a valid access_token.
   res.send('Secret area');
 });
