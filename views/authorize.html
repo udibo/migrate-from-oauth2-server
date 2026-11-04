@@ -2,11 +2,12 @@
 <html>
   <head><title>Authorize</title></head>
   <body>
-    <h1>Allow <%= query.client_id %> to access your account?</h1>
-    <form method="post" action="/oauth/authorize">
-      <% Object.keys(query).forEach(function(name) { %>
-        <input type="hidden" name="<%= name %>" value="<%= query[name] %>">
-      <% }); %>
+    <h1>Allow <%= clientId %> to access your account?</h1>
+    <% if (requestedScope) { %>
+      <p>It asks for: <%= requestedScope %></p>
+    <% } %>
+    <form method="post" action="/oauth/consent">
+      <input type="hidden" name="consent" value="<%= consent %>">
       <button type="submit">Allow</button>
     </form>
   </body>

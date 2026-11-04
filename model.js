@@ -3,177 +3,394 @@
  * Module dependencies.
  */
 
+var crypto = require('node:crypto');
+var oauth2 = require('@udibo/oauth2/server');
+var authorization = require('@udibo/oauth2/server/authorization');
 var pg = new (require('pg').Pool)({ connectionString: process.env.DATABASE_URL });
 
-/*
- * Get access token.
- */
+var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-module.exports.getAccessToken = function(bearerToken) {
-  return pg.query('SELECT access_token, access_token_expires_on, client_id, refresh_token, refresh_token_expires_on, user_id FROM oauth_tokens WHERE access_token = $1', [bearerToken])
-    .then(function(result) {
-      var token = result.rows[0];
+function digest(value) {
+  return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+}
 
-      if (!token) {
-        return;
-      }
+function matchesDigest(value, expected) {
+  var actual = Buffer.from(digest(value), 'hex');
+  var stored = Buffer.from(expected, 'hex');
+  return actual.length === stored.length && crypto.timingSafeEqual(actual, stored);
+}
 
-      return {
-        accessToken: token.access_token,
-        accessTokenExpiresAt: token.access_token_expires_on,
-        client: {id: token.client_id},
-        user: {id: token.user_id}, // could be any object
-      };
-    });
-};
+function optional(value) {
+  return value === null ? undefined : value;
+}
 
-/**
- * Get client.
- */
+function toScope(value) {
+  return value ? new oauth2.BasicScope(value) : undefined;
+}
 
-module.exports.getClient = function(clientId, clientSecret) {
-  return pg.query('SELECT client_id, client_secret, redirect_uri FROM oauth_clients WHERE client_id = $1 AND ($2::text IS NULL OR client_secret = $2)', [clientId, clientSecret])
-    .then(function(result) {
-      var oAuthClient = result.rows[0];
+function fromScope(scope) {
+  return scope ? scope.toString() || null : null;
+}
 
-      if (!oAuthClient) {
-        return;
-      }
-
-      return {
-        id: oAuthClient.client_id,
-        clientId: oAuthClient.client_id,
-        clientSecret: oAuthClient.client_secret,
-        redirectUris: [oAuthClient.redirect_uri],
-        grants: ['password', 'refresh_token', 'authorization_code'], // the list of OAuth2 grant types that should be allowed
-      };
-    });
-};
-
-/**
- * Get refresh token.
- */
-
-module.exports.getRefreshToken = function(bearerToken) {
-  return pg.query('SELECT access_token, access_token_expires_on, client_id, refresh_token, refresh_token_expires_on, user_id FROM oauth_tokens WHERE refresh_token = $1', [bearerToken])
-    .then(function(result) {
-      var token = result.rows[0];
-
-      if (!token) {
-        return false;
-      }
-
-      return {
-        refreshToken: token.refresh_token,
-        refreshTokenExpiresAt: token.refresh_token_expires_on,
-        client: {id: token.client_id},
-        user: {id: token.user_id},
-      };
-    });
-};
-
-/*
- * Get user.
- */
-
-module.exports.getUser = function(username, password) {
-  return pg.query('SELECT id FROM users WHERE username = $1 AND password = $2', [username, password])
-    .then(function(result) {
-      return result.rowCount ? result.rows[0] : false;
-    });
-};
-
-/**
- * Save token.
- */
-
-module.exports.saveToken = function(token, client, user) {
-  return pg.query('INSERT INTO oauth_tokens(id, access_token, access_token_expires_on, client_id, refresh_token, refresh_token_expires_on, user_id) VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6)', [
-    token.accessToken,
-    token.accessTokenExpiresAt,
-    client.id,
-    token.refreshToken,
-    token.refreshTokenExpiresAt,
-    user.id
-  ]).then(function() {
-    return {
-      accessToken: token.accessToken,
-      accessTokenExpiresAt: token.accessTokenExpiresAt,
-      refreshToken: token.refreshToken,
-      refreshTokenExpiresAt: token.refreshTokenExpiresAt,
-      client: {id: client.id},
-      user: {id: user.id},
-    };
+function transaction(pool, work) {
+  return pool.connect().then(function(client) {
+    return client.query('BEGIN')
+      .then(function() {
+        return work(client);
+      })
+      .then(function(result) {
+        return client.query('COMMIT').then(function() {
+          client.release();
+          return result;
+        });
+      }, function(error) {
+        return client.query('ROLLBACK').then(function() {
+          client.release();
+          throw error;
+        }, function() {
+          client.release(true);
+          throw error;
+        });
+      });
   });
-};
+}
 
-/**
- * Revoke token.
- */
+function lockFamilies(client, familyIds) {
+  return familyIds.slice().sort().reduce(function(previous, familyId) {
+    return previous.then(function() {
+      return client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [familyId]);
+    });
+  }, Promise.resolve());
+}
 
-module.exports.revokeToken = function(token) {
-  return pg.query('DELETE FROM oauth_tokens WHERE refresh_token = $1', [token.refreshToken])
+class PostgresClientService {
+  constructor(options) {
+    this.pool = (options && options.pool) || pg;
+  }
+
+  get(id) {
+    return this.pool.query('SELECT client_id, client_secret, redirect_uri, grants, user_id FROM oauth_clients WHERE client_id = $1', [id])
+      .then(function(result) {
+        return result.rows[0] ? toClient(result.rows[0]) : undefined;
+      });
+  }
+
+  getAuthenticated(id, secret) {
+    return this.pool.query('SELECT client_id, client_secret, redirect_uri, grants, user_id FROM oauth_clients WHERE client_id = $1', [id])
+      .then(function(result) {
+        var row = result.rows[0];
+
+        if (!row) {
+          return;
+        }
+
+        if (row.client_secret === null) {
+          return secret ? undefined : toClient(row);
+        }
+
+        return secret && matchesDigest(secret, row.client_secret) ? toClient(row) : undefined;
+      });
+  }
+
+  getUser(client) {
+    var id = typeof client === 'string' ? client : client.id;
+    return this.pool.query('SELECT users.id, users.username FROM oauth_clients JOIN users ON users.id = oauth_clients.user_id WHERE oauth_clients.client_id = $1', [id])
+      .then(function(result) {
+        return result.rows[0];
+      });
+  }
+}
+
+function toClient(row) {
+  return {
+    id: row.client_id,
+    grants: row.grants,
+    redirectUris: row.redirect_uri ? [row.redirect_uri] : [],
+  };
+}
+
+class PostgresUserService {
+  constructor(options) {
+    this.pool = (options && options.pool) || pg;
+  }
+
+  get(id) {
+    if (!UUID.test(id)) {
+      return Promise.resolve();
+    }
+
+    return this.pool.query('SELECT id, username FROM users WHERE id = $1', [id])
+      .then(function(result) {
+        return result.rows[0];
+      });
+  }
+
+  getAuthenticated(username, password) {
+    return this.pool.query('SELECT id, username FROM users WHERE username = $1 AND password = $2', [username, password])
+      .then(function(result) {
+        return result.rows[0];
+      });
+  }
+}
+
+var TOKEN_COLUMNS = 'id, access_token_expires_on, client_id, refresh_token_expires_on, user_id, scope, family_id, family_created_at, rotated_at, authentication_context';
+
+class PostgresTokenService extends authorization.AbstractTokenService {
+  constructor(options) {
+    super(options);
+    this.pool = (options && options.pool) || pg;
+    this.defaultScope = options && options.defaultScope;
+  }
+
+  acceptedScope(client, user, scope) {
+    return Promise.resolve(scope || (user ? toScope(this.defaultScope) : scope));
+  }
+
+  getToken(accessToken) {
+    return this.pool.query('SELECT ' + TOKEN_COLUMNS + ' FROM oauth_tokens WHERE access_token = $1 AND revoked_at IS NULL', [digest(accessToken)])
+      .then(function(result) {
+        return result.rows[0] ? toToken(result.rows[0], accessToken) : undefined;
+      });
+  }
+
+  getRefreshToken(refreshToken) {
+    return this.pool.query('SELECT ' + TOKEN_COLUMNS + ' FROM oauth_tokens WHERE refresh_token = $1 AND revoked_at IS NULL', [digest(refreshToken)])
+      .then(function(result) {
+        return result.rows[0] ? toRefreshToken(result.rows[0], refreshToken) : undefined;
+      });
+  }
+
+  getRevokedRefreshToken(refreshToken) {
+    return this.pool.query('SELECT ' + TOKEN_COLUMNS + ' FROM oauth_tokens WHERE refresh_token = $1 AND revoked_at IS NOT NULL', [digest(refreshToken)])
+      .then(function(result) {
+        return result.rows[0] ? toRefreshToken(result.rows[0], refreshToken) : undefined;
+      });
+  }
+
+  save(token) {
+    return insertToken(this.pool, token).then(function() {
+      return token;
+    });
+  }
+
+  revoke(token, hint) {
+    var pool = this.pool;
+
+    if (typeof token !== 'string') {
+      return token.refreshToken
+        ? revokeBy(pool, 'refresh_token', token.refreshToken)
+        : revokeBy(pool, 'access_token', token.accessToken);
+    }
+
+    var columns = hint === 'refresh_token' ? ['refresh_token', 'access_token'] : ['access_token', 'refresh_token'];
+    return revokeBy(pool, columns[0], token).then(function(revoked) {
+      return revoked || revokeBy(pool, columns[1], token);
+    });
+  }
+
+  rotate(current, next) {
+    var self = this;
+    return transaction(this.pool, function(client) {
+      return lockFamilies(client, [current.familyId || next.familyId])
+        .then(function() {
+          return client.query('UPDATE oauth_tokens SET revoked_at = now(), rotated_at = now() WHERE refresh_token = $1 AND revoked_at IS NULL', [digest(current.refreshToken)]);
+        })
+        .then(function(claim) {
+          if (!claim.rowCount) {
+            return;
+          }
+
+          return self.afterRotationClaim()
+            .then(function() {
+              return insertToken(client, next);
+            })
+            .then(function() {
+              return next;
+            });
+        });
+    });
+  }
+
+  exchangeCode(authorizationCode, token) {
+    var self = this;
+    return transaction(this.pool, function(client) {
+      return client.query('DELETE FROM oauth_authorization_codes WHERE authorization_code = $1', [digest(authorizationCode.code)])
+        .then(function(claim) {
+          if (!claim.rowCount) {
+            return;
+          }
+
+          return self.afterExchangeClaim()
+            .then(function() {
+              return insertToken(client, token);
+            })
+            .then(function() {
+              return token;
+            });
+        });
+    });
+  }
+
+  revokeCode(code, client, codeVerifierHash) {
+    return transaction(this.pool, function(db) {
+      var issued;
+      return db.query('SELECT id, family_id FROM oauth_tokens WHERE authorization_code = $1 AND ($2::text IS NULL OR client_id = $2) AND ($3::text IS NULL OR code_verifier_hash = $3)', [
+        digest(code),
+        client ? client.id : null,
+        codeVerifierHash || null
+      ])
+        .then(function(result) {
+          issued = result.rows;
+          return lockFamilies(db, Array.from(new Set(issued.map(function(row) {
+            return row.family_id;
+          }).filter(Boolean))));
+        })
+        .then(function() {
+          if (!issued.length) {
+            return { rowCount: 0 };
+          }
+
+          return db.query('UPDATE oauth_tokens SET revoked_at = now() WHERE revoked_at IS NULL AND (id = ANY($1::uuid[]) OR family_id = ANY($2::text[]))', [
+            issued.map(function(row) {
+              return row.id;
+            }),
+            issued.map(function(row) {
+              return row.family_id;
+            }).filter(Boolean)
+          ]);
+        })
+        .then(function(result) {
+          return result.rowCount > 0;
+        });
+    });
+  }
+
+  revokeFamily(familyId) {
+    return transaction(this.pool, function(client) {
+      return lockFamilies(client, [familyId])
+        .then(function() {
+          return client.query('UPDATE oauth_tokens SET revoked_at = now() WHERE family_id = $1 AND revoked_at IS NULL', [familyId]);
+        })
+        .then(function(result) {
+          return result.rowCount > 0;
+        });
+    });
+  }
+
+  afterRotationClaim() {
+    return Promise.resolve();
+  }
+
+  afterExchangeClaim() {
+    return Promise.resolve();
+  }
+}
+
+function insertToken(db, token) {
+  return db.query('INSERT INTO oauth_tokens(id, access_token, access_token_expires_on, client_id, refresh_token, refresh_token_expires_on, user_id, scope, authorization_code, code_verifier_hash, family_id, family_created_at, authentication_context) VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)', [
+    digest(token.accessToken),
+    token.accessTokenExpiresAt || null,
+    token.client.id,
+    token.refreshToken ? digest(token.refreshToken) : null,
+    token.refreshTokenExpiresAt || null,
+    token.user ? token.user.id : null,
+    fromScope(token.scope),
+    token.code ? digest(token.code) : null,
+    token.codeVerifierHash || null,
+    token.familyId || null,
+    token.familyCreatedAt || null,
+    token.authenticationContext ? JSON.stringify(token.authenticationContext) : null
+  ]);
+}
+
+function revokeBy(pool, column, value) {
+  return pool.query('UPDATE oauth_tokens SET revoked_at = now() WHERE ' + column + ' = $1 AND revoked_at IS NULL', [digest(value)])
     .then(function(result) {
       return result.rowCount > 0;
     });
-};
+}
 
-/**
- * Save authorization code.
- */
+function toToken(row, accessToken) {
+  return {
+    accessToken: accessToken,
+    accessTokenExpiresAt: optional(row.access_token_expires_on),
+    client: { id: row.client_id },
+    user: row.user_id ? { id: row.user_id } : undefined,
+    scope: toScope(row.scope),
+    authenticationContext: optional(row.authentication_context),
+  };
+}
 
-module.exports.saveAuthorizationCode = function(code, client, user) {
-  return pg.query('INSERT INTO oauth_authorization_codes(authorization_code, expires_at, redirect_uri, client_id, user_id) VALUES ($1, $2, $3, $4, $5)', [
-    code.authorizationCode,
-    code.expiresAt,
-    code.redirectUri,
-    client.id,
-    user.id
-  ]).then(function() {
-    return {
-      authorizationCode: code.authorizationCode,
-      expiresAt: code.expiresAt,
-      redirectUri: code.redirectUri,
-      client: {id: client.id},
-      user: {id: user.id},
-    };
+function toRefreshToken(row, refreshToken) {
+  return Object.assign(toToken(row, ''), {
+    refreshToken: refreshToken,
+    refreshTokenExpiresAt: optional(row.refresh_token_expires_on),
+    familyId: optional(row.family_id),
+    familyCreatedAt: optional(row.family_created_at),
+    rotatedAt: optional(row.rotated_at),
   });
-};
+}
 
-/**
- * Get authorization code.
- */
+class PostgresAuthorizationCodeService extends authorization.AbstractAuthorizationCodeService {
+  constructor(options) {
+    super(options);
+    this.pool = (options && options.pool) || pg;
+  }
 
-module.exports.getAuthorizationCode = function(authorizationCode) {
-  return pg.query('SELECT authorization_code, expires_at, redirect_uri, client_id, user_id FROM oauth_authorization_codes WHERE authorization_code = $1', [authorizationCode])
-    .then(function(result) {
-      var code = result.rows[0];
+  get(code) {
+    return this.pool.query('SELECT expires_at, redirect_uri, client_id, user_id, scope, code_challenge, code_challenge_method, nonce, authentication_context FROM oauth_authorization_codes WHERE authorization_code = $1', [digest(code)])
+      .then(function(result) {
+        var row = result.rows[0];
 
-      if (!code) {
-        return;
-      }
+        if (!row) {
+          return;
+        }
 
-      return {
-        code: code.authorization_code,
-        authorizationCode: code.authorization_code,
-        expiresAt: code.expires_at,
-        redirectUri: code.redirect_uri,
-        client: {id: code.client_id},
-        user: {id: code.user_id},
-      };
+        return {
+          code: code,
+          expiresAt: row.expires_at,
+          redirectUri: optional(row.redirect_uri),
+          client: { id: row.client_id },
+          user: { id: row.user_id },
+          scope: toScope(row.scope),
+          challenge: optional(row.code_challenge),
+          challengeMethod: optional(row.code_challenge_method),
+          nonce: optional(row.nonce),
+          authenticationContext: optional(row.authentication_context),
+        };
+      });
+  }
+
+  save(code) {
+    return this.pool.query('INSERT INTO oauth_authorization_codes(authorization_code, expires_at, redirect_uri, client_id, user_id, scope, code_challenge, code_challenge_method, nonce, authentication_context) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)', [
+      digest(code.code),
+      code.expiresAt,
+      code.redirectUri || null,
+      code.client.id,
+      code.user.id,
+      fromScope(code.scope),
+      code.challenge || null,
+      code.challengeMethod || null,
+      code.nonce || null,
+      code.authenticationContext ? JSON.stringify(code.authenticationContext) : null
+    ]).then(function() {
+      return code;
     });
-};
+  }
 
-/**
- * Revoke authorization code.
- */
+  revoke(code) {
+    return this.pool.query('DELETE FROM oauth_authorization_codes WHERE authorization_code = $1', [digest(typeof code === 'string' ? code : code.code)])
+      .then(function(result) {
+        return result.rowCount > 0;
+      });
+  }
+}
 
-module.exports.revokeAuthorizationCode = function(code) {
-  return pg.query('DELETE FROM oauth_authorization_codes WHERE authorization_code = $1', [code.authorizationCode])
-    .then(function(result) {
-      return result.rowCount > 0;
-    });
-};
+module.exports.PostgresClientService = PostgresClientService;
+module.exports.PostgresUserService = PostgresUserService;
+module.exports.PostgresTokenService = PostgresTokenService;
+module.exports.PostgresAuthorizationCodeService = PostgresAuthorizationCodeService;
+module.exports.digest = digest;
 
 /**
  * Close the database pool (used by the tests).
