@@ -1,0 +1,23 @@
+{
+  "name": "migrate-from-oauth2-server",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The express-oauth-server PostgreSQL example, moved to @udibo/oauth2 and then to Udibo one tagged step at a time.",
+  "license": "MIT",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "body-parser": "1.20.9",
+    "co-views": "2.1.0",
+    "ejs": "3.1.10",
+    "express": "4.22.3",
+    "express-oauth-server": "2.0.0",
+    "express-session": "1.19.0",
+    "pg": "8.23.1"
+  }
+}
