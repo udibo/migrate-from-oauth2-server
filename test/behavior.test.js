@@ -168,7 +168,11 @@ function atProvider(authorizationUrl, user, jar) {
         }
         return request(new URL(submission.action || url, url).href, {
           method: 'POST',
-          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          headers: {
+            'content-type': 'application/x-www-form-urlencoded',
+            origin: new URL(url).origin,
+            referer: url
+          },
           body: submission.body
         });
       });
