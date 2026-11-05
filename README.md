@@ -13,7 +13,7 @@ that step changes.
 | `step-0-upstream` | The upstream example, fixed only as far as it needs to run |
 | `step-1-udibo-package` | `@udibo/oauth2` as its own authorization and resource server |
 | `step-2-udibo-idp` | Sign-in through an identity provider: the package's local one in development and CI, Udibo's hosted identity service in production |
-| `step-3-user-import` | Users exported for Udibo's import, clients registered again at Udibo, and the local passwords retired _(not yet tagged)_ |
+| `step-3-user-import` | Users exported for Udibo's import, clients registered again at Udibo, and the local passwords retired |
 
 ## Step 0: the upstream example
 
