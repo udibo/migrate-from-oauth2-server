@@ -7,8 +7,10 @@
  *
  *   npm run export:users -- <file> [--cost=10|11|12]
  *
- * The file is created with mode 0600 and never overwritten; the command
- * refuses a path that already exists. It never writes the records to stdout.
+ * The records go to <file>.partial, created with mode 0600, which becomes
+ * <file> only once every user is written; the command refuses a path that
+ * already exists, and removes the partial file when it fails or is
+ * interrupted (SIGINT, SIGTERM). It never writes the records to stdout.
  */
 
 var fs = require('fs');
@@ -19,6 +21,7 @@ var MIN_COST = 10;
 var MAX_COST = 12;
 var DEFAULT_COST = MAX_COST;
 var FILE_MODE = 0o600;
+var SIGNAL_EXIT_CODES = { SIGINT: 130, SIGTERM: 143 };
 var USAGE = 'Usage: npm run export:users -- <file> [--cost=' + MIN_COST + '..' + MAX_COST + ']';
 
 function checkCost(cost) {
@@ -28,30 +31,48 @@ function checkCost(cost) {
   return cost;
 }
 
+function refuseExisting(file) {
+  if (fs.existsSync(file)) {
+    var error = new Error(file + ' already exists');
+    error.code = 'EEXIST';
+    throw error;
+  }
+}
+
 /**
- * Exports every row of `users` through `client` to a new file at `file`.
- * Resolves with the number of users written. Removes the file again if the
- * export fails part way.
+ * Exports every row of `users` through `client` to a new file at `file`,
+ * writing `<file>.partial` and moving it into place once complete. Resolves
+ * with the number of users written. Rejects, leaving neither file, when the
+ * export fails or `options.signal` aborts.
  */
 async function exportUsers(client, file, options) {
   var cost = checkCost(options && options.cost !== undefined ? options.cost : DEFAULT_COST);
+  var signal = options && options.signal;
+  var partial = file + '.partial';
+
+  refuseExisting(file);
   var result = await client.query('SELECT username, password FROM users ORDER BY username, id');
-  var fd = fs.openSync(file, 'wx', FILE_MODE);
+  var fd = fs.openSync(partial, 'wx', FILE_MODE);
 
   try {
     fs.fchmodSync(fd, FILE_MODE);
     for (var row of result.rows) {
+      signal?.throwIfAborted();
       var record = { username: row.username, legacyCredential: await bcrypt.hash(row.password, cost) };
       fs.writeSync(fd, JSON.stringify(record) + '\n');
     }
+    signal?.throwIfAborted();
     fs.fsyncSync(fd);
-  } catch (error) {
     fs.closeSync(fd);
-    fs.rmSync(file, { force: true });
-    throw error;
+    fd = undefined;
+    fs.linkSync(partial, file);
+  } finally {
+    if (fd !== undefined) {
+      fs.closeSync(fd);
+    }
+    fs.rmSync(partial, { force: true });
   }
 
-  fs.closeSync(fd);
   return result.rows.length;
 }
 
@@ -94,17 +115,32 @@ async function main(args) {
     return 2;
   }
 
+  var controller = new AbortController();
+  function interrupt(signal) {
+    controller.abort(signal);
+  }
+  Object.keys(SIGNAL_EXIT_CODES).forEach(function(signal) {
+    process.on(signal, interrupt);
+  });
+
   var client = new pg.Client({ connectionString: process.env.DATABASE_URL });
   try {
     await client.connect();
-    var count = await exportUsers(client, options.file, { cost: options.cost });
+    var count = await exportUsers(client, options.file, { cost: options.cost, signal: controller.signal });
     console.error('Exported ' + count + ' users to ' + options.file + ' (bcrypt cost ' + options.cost + ', mode 0600).');
     console.error('The file holds a hash of every password. Delete it once the import is verified.');
     return 0;
   } catch (error) {
-    console.error(error.code === 'EEXIST' ? options.file + ' already exists; choose a new path.' : error);
+    if (controller.signal.aborted) {
+      console.error('Interrupted; no file was written.');
+      return SIGNAL_EXIT_CODES[controller.signal.reason];
+    }
+    console.error(error.code === 'EEXIST' ? options.file + ' (or ' + options.file + '.partial) already exists; choose a new path.' : error);
     return 1;
   } finally {
+    Object.keys(SIGNAL_EXIT_CODES).forEach(function(signal) {
+      process.off(signal, interrupt);
+    });
     await client.end();
   }
 }
