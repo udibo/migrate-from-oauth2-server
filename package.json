@@ -10,7 +10,8 @@
     "db:setup": "node scripts/setup-db.js",
     "db:migrate": "node scripts/migrate-db.js",
     "test": "node --test --test-concurrency=1 \"test/*.test.js\"",
-    "export:users": "node scripts/export-users.js"
+    "export:users": "node scripts/export-users.js",
+    "db:retire-users": "node scripts/retire-users.js"
   },
   "engines": {
     "node": ">=22.12"
