@@ -8,8 +8,12 @@ var ExpressResourceServer = require('@udibo/oauth2/express/resource-server').Exp
 var JwksTokenReader = require('@udibo/oauth2/server/resource').JwksTokenReader;
 var render = require('co-views')('views', { map: { html: 'ejs' } });
 var session = require('express-session');
+var MemoryStore = require('memorystore')(session);
 
 var MAX_PENDING_SIGN_INS = 10;
+var PENDING_SIGN_IN_SECONDS = 10 * 60;
+var DEFAULT_SESSION_TTL_SECONDS = 8 * 60 * 60;
+var STORE_CHECK_PERIOD_SECONDS = 60;
 
 function required(name) {
   var value = process.env[name];
@@ -17,6 +21,20 @@ function required(name) {
     throw new Error('Set ' + name + ' (see .env.example)');
   }
   return value;
+}
+
+function seconds(name, fallback) {
+  var value = Number(process.env[name]);
+  return value > 0 ? value : fallback;
+}
+
+// TRUST_PROXY takes what Express's "trust proxy" setting takes: true, a hop
+// count, or addresses and names such as "loopback".
+function trustProxy(value) {
+  if (value === 'true' || value === 'false') {
+    return value === 'true';
+  }
+  return /^\d+$/.test(value) ? Number(value) : value;
 }
 
 // Return a path on this site, or nothing for a value that would leave it.
@@ -102,6 +120,14 @@ function destroy(req) {
 
 var issuer = required('AUTH_ISSUER');
 var postLogoutRedirectUri = process.env.AUTH_POST_LOGOUT_REDIRECT_URI;
+var sessionTtlSeconds = seconds('SESSION_TTL_SECONDS', DEFAULT_SESSION_TTL_SECONDS);
+
+// The app is served over https wherever its registered callback is.
+var cookieOptions = {
+  httpOnly: true,
+  sameSite: 'lax',
+  secure: new URL(required('AUTH_REDIRECT_URI')).protocol === 'https:'
+};
 
 // The identity provider signs users in; this app is one of its clients.
 var client = new oauthClient.DirectClient({
@@ -154,16 +180,31 @@ function signInFailed(res) {
 // Create an Express application.
 var app = express();
 
+if (process.env.TRUST_PROXY) {
+  app.set('trust proxy', trustProxy(process.env.TRUST_PROXY));
+}
+
+// Sessions expire, and the store drops them once they have.
+var sessionStore = new MemoryStore({
+  checkPeriod: Math.min(sessionTtlSeconds, STORE_CHECK_PERIOD_SECONDS) * 1000
+});
+app.locals.sessionStore = sessionStore;
+
 // Remember the signed-in user, and the sign-ins this browser has started.
 app.use(session({
-  secret: process.env.SESSION_SECRET || 'development-only-secret',
+  secret: required('SESSION_SECRET'),
+  store: sessionStore,
   resave: false,
   saveUninitialized: false,
-  cookie: { httpOnly: true, sameSite: 'lax' }
+  cookie: Object.assign({ maxAge: sessionTtlSeconds * 1000 }, cookieOptions)
 }));
 
 // Start a sign-in at the identity provider, with PKCE and state.
 app.get('/login', function(req, res, next) {
+  // A session that only waits for a sign-in lives as long as the sign-in may.
+  if (!req.session.user) {
+    req.session.cookie.maxAge = Math.min(PENDING_SIGN_IN_SECONDS, sessionTtlSeconds) * 1000;
+  }
   return client.login({
     returnTo: localPath(req.query.redirect) || '/home',
     authRequestStorage: sessionAuthRequests(req)
@@ -232,7 +273,7 @@ app.post('/logout', function(req, res, next) {
 
   return destroy(req)
     .then(function() {
-      res.clearCookie('connect.sid', { httpOnly: true, sameSite: 'lax' });
+      res.clearCookie('connect.sid', cookieOptions);
       return client.discover();
     })
     .then(function() {
@@ -262,6 +303,15 @@ app.get('/secret', resource.protect(), function(req, res) {
 app.get('/public', function(req, res) {
   // Does not require an access_token.
   res.send('Public area');
+});
+
+// Answer an unexpected error without its details.
+app.use(function(error, req, res, next) {
+  console.error(error);
+  if (res.headersSent) {
+    return next(error);
+  }
+  return res.status(500).send('Something went wrong.');
 });
 
 module.exports = app;

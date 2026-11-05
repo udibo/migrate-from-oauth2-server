@@ -15,6 +15,8 @@ var timers = require('node:timers/promises');
 var identityProvider = require('./identity-provider');
 
 var LONGEST_EXPIRY_WAIT_SECONDS = 60;
+var SHORT_SESSION_TTL_SECONDS = 2;
+var APP_PATH = require.resolve('../index.js');
 
 var provider;
 var metadata;
@@ -242,6 +244,82 @@ function userTokens() {
   });
 }
 
+function listen(app) {
+  var instance = http.createServer(app);
+  return new Promise(function(resolve) {
+    instance.listen(0, '127.0.0.1', resolve);
+  }).then(function() {
+    return {
+      url: 'http://127.0.0.1:' + instance.address().port,
+      close: function() {
+        if (app.locals.sessionStore.stopInterval) {
+          app.locals.sessionStore.stopInterval();
+        }
+        instance.closeAllConnections();
+        return new Promise(function(resolve) {
+          instance.close(resolve);
+        });
+      }
+    };
+  });
+}
+
+// A second instance of the app, loaded with some settings changed, beside the
+// one the other tests use.
+function withApp(settings, use) {
+  var original = require.cache[APP_PATH];
+  var saved = {};
+  Object.keys(settings).forEach(function(name) {
+    saved[name] = process.env[name];
+    process.env[name] = settings[name];
+  });
+  var app;
+  try {
+    delete require.cache[APP_PATH];
+    app = require(APP_PATH);
+  } finally {
+    require.cache[APP_PATH] = original;
+    Object.keys(saved).forEach(function(name) {
+      if (saved[name] === undefined) {
+        delete process.env[name];
+      } else {
+        process.env[name] = saved[name];
+      }
+    });
+  }
+  return listen(app).then(function(instance) {
+    return Promise.resolve().then(function() {
+      return use(instance, app);
+    }).finally(instance.close);
+  });
+}
+
+function sessionId(cookie) {
+  var signed = decodeURIComponent(cookie.slice(cookie.indexOf('=') + 1));
+  return signed.slice(2, signed.lastIndexOf('.'));
+}
+
+function storedSession(store, cookie) {
+  return new Promise(function(resolve, reject) {
+    store.get(sessionId(cookie), function(error, value) {
+      return error ? reject(error) : resolve(value);
+    });
+  });
+}
+
+// How many sessions the store still holds in memory, read without touching
+// them: reading a session is itself what makes some stores drop an expired
+// one, and nothing reads an abandoned session.
+function heldSessions(store) {
+  if (store.store && typeof store.store.itemCount === 'number') {
+    return store.store.itemCount;
+  }
+  if (store.sessions) {
+    return Object.keys(store.sessions).length;
+  }
+  throw new Error('Teach heldSessions to count this session store');
+}
+
 test.before(function() {
   return identityProvider.start().then(function(started) {
     provider = started;
@@ -251,6 +329,7 @@ test.before(function() {
     return response.json();
   }).then(function(document) {
     metadata = document;
+    process.env.SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
     server = http.createServer(require('../index.js'));
     return new Promise(function(resolve) {
       server.listen(0, '127.0.0.1', resolve);
@@ -352,6 +431,74 @@ test('only returns to a path on this site after sign-in', function() {
   });
 });
 
+test('drops the sessions of sign-ins that were started and never finished once their lifetime passes', function() {
+  return withApp({ SESSION_TTL_SECONDS: String(SHORT_SESSION_TTL_SECONDS) }, function(instance, app) {
+    var store = app.locals.sessionStore;
+    var started = [];
+    for (var i = 0; i < 50; i += 1) {
+      started.push(fetch(instance.url + '/login', { redirect: 'manual' }));
+    }
+    return Promise.all(started).then(function(responses) {
+      responses.forEach(function(response) {
+        assert.equal(response.status, 302);
+        assert.match(response.headers.get('set-cookie'), /;\s*Expires=/i);
+      });
+      assert.equal(heldSessions(store), 50);
+      var deadline = Date.now() + (SHORT_SESSION_TTL_SECONDS * 3 + 2) * 1000;
+      function waitForEmpty() {
+        var remaining = heldSessions(store);
+        if (remaining === 0 || Date.now() > deadline) {
+          return remaining;
+        }
+        return timers.setTimeout(250).then(waitForEmpty);
+      }
+      return waitForEmpty();
+    }).then(function(remaining) {
+      assert.equal(remaining, 0);
+    });
+  });
+});
+
+test('keeps a session that only waits for a sign-in for ten minutes, and a signed-in one for the session lifetime', function() {
+  var store = require('../index.js').locals.sessionStore;
+  return get('/login').then(function(response) {
+    return storedSession(store, sessionCookie(response));
+  }).then(function(pending) {
+    assert.equal(pending.cookie.originalMaxAge, 10 * 60 * 1000);
+    return signIn('/home');
+  }).then(function(result) {
+    return storedSession(store, result.cookie);
+  }).then(function(signedIn) {
+    assert.equal(signedIn.cookie.originalMaxAge, 8 * 60 * 60 * 1000);
+  });
+});
+
+test('marks the session cookie Secure when the app is served over https, behind a proxy it trusts', function() {
+  return withApp({ AUTH_REDIRECT_URI: 'https://app.example.test/callback', TRUST_PROXY: 'loopback' }, function(instance) {
+    return Promise.all([
+      fetch(instance.url + '/login', { redirect: 'manual', headers: { 'x-forwarded-proto': 'https' } }),
+      fetch(instance.url + '/login', { redirect: 'manual' })
+    ]).then(function(responses) {
+      assert.equal(responses[0].status, 302);
+      assert.match(responses[0].headers.get('set-cookie'), /;\s*Secure/i);
+      assert.equal(responses[1].headers.get('set-cookie'), null);
+    });
+  });
+});
+
+test('answers an unexpected error with a fixed message, without its details', function(t) {
+  var logged = t.mock.method(console, 'error', function() {});
+  return withApp({ AUTH_ISSUER: 'http://127.0.0.1:1' }, function(instance) {
+    return fetch(instance.url + '/login', { redirect: 'manual' });
+  }).then(function(response) {
+    assert.equal(response.status, 500);
+    return response.text();
+  }).then(function(body) {
+    assert.equal(body, 'Something went wrong.');
+    assert.equal(logged.mock.callCount(), 1);
+  });
+});
+
 test('refuses a wrong password at the identity provider, which then sends no code to the app', function() {
   return get('/login').then(function(response) {
     assert.equal(response.status, 302);
@@ -394,9 +541,10 @@ test('refuses a callback for a sign-in this browser did not start, leaving the c
     });
 });
 
-test('refuses a callback with an unknown state, an error or no code', function() {
+test('refuses a callback with an unknown state, an error or no code, starting no session', function() {
+  var cookie;
   return get('/login').then(function(response) {
-    var cookie = sessionCookie(response);
+    cookie = sessionCookie(response);
     var state = new URL(response.headers.get('location')).searchParams.get('state');
     var iss = encodeURIComponent(metadata.issuer);
     return Promise.all([
@@ -407,8 +555,12 @@ test('refuses a callback with an unknown state, an error or no code', function()
     ]);
   }).then(function(responses) {
     assert.deepEqual(responses.map(function(response) {
-      return [response.status, sessionCookie(response)];
-    }), [[400, undefined], [400, undefined], [400, undefined], [400, undefined]]);
+      var set = sessionCookie(response);
+      return [response.status, set === undefined || sessionId(set) === sessionId(cookie)];
+    }), [[400, true], [400, true], [400, true], [400, true]]);
+    return get('/home', cookie);
+  }).then(function(response) {
+    assert.equal(response.status, 302);
   });
 });
 
