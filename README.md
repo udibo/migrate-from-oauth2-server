@@ -531,6 +531,26 @@ The order matters, and each part below follows it:
   SELECT username, count(*) FROM users GROUP BY username HAVING count(*) > 1;
   ```
 
+  If you leave one in, the import keeps the first record with that username
+  and skips the rest as duplicates.
+
+- **Usernames must be ones a user can sign in with.** The users table has no
+  email addresses, so each user signs in at Udibo with their username alone.
+  The import refuses a record whose username holds an `@`, looks like a phone
+  number (seven or more digits, with nothing but `+`, spaces, `-`, `.` and
+  brackets around them), or is longer than 50 characters. Udibo's sign-in
+  page would read such a username as an email address or a phone number, or
+  could not hold it. Find them before you export, and give those users a new
+  username:
+
+  ```sql
+  SELECT username FROM users
+  WHERE username LIKE '%@%'
+     OR (username ~ '^\+?[0-9[:space:]().-]+$'
+         AND length(regexp_replace(username, '[^0-9]', '', 'g')) >= 7)
+     OR length(username) > 50;
+  ```
+
 - **The table must stop changing.** This example has no sign-up and no
   password change, so its users table changes only when you edit it. If your
   app lets users sign up or change their password, stop that before the
@@ -590,21 +610,29 @@ in case one is written inside it.
 ### Import the file
 
 Today, Udibo runs the import for you: you send the file, Udibo imports it
-into your tenant and returns the import report, with the number of users
-imported and each record it skipped and why. Each imported user keeps their
+into your tenant and returns the import report: the number of users
+imported, the number skipped because their username was already taken, and
+each record it refused, with the reason. Each imported user keeps their
 `legacyCredential` until their first sign-in.
+
+Importing the same file again imports no one: every user is skipped as a
+duplicate, and a user who has already signed in keeps their upgraded
+password.
 
 What a user experiences:
 
 - They sign in at your tenant's sign-in page with the **same username and
-  password** they used before. There is no password-reset email and no new
+  password** they used before. The page asks for an email or username; they
+  enter their username. There is no password-reset email and no new
   password to choose.
 - That first sign-in checks the password against the imported bcrypt hash,
   then upgrades the stored credential to Udibo's own password hashing. From
   then on, the imported hash is no longer used.
 - The users table has no email addresses, so the import carries none. A user
   who forgets their password has nowhere to receive a reset until an email
-  address is added to their account.
+  address is added to their account. The sign-in page still offers
+  "Forgot password?" and a sign-in code by email; neither can reach a user
+  without an email address.
 
 ### Verify the import
 
@@ -617,10 +645,42 @@ Then delete the file.
 
 #### Verified against Udibo
 
-> **Not yet recorded.** This section will record the run that imported this
-> repository's seed users into a Udibo tenant and signed one in with their
-> existing password, with no reset: its date, the `@udibo/oauth2` version,
-> and the import report.
+This run used a **local Udibo development server**, not Udibo's hosted
+service, on 2026-11-05. It ran Udibo's import tool directly instead of
+sending the file, so it shows what the import does, not the hand-off.
+
+- **Versions:** Udibo at commit `352558e`, whose server runs `@udibo/oauth2`
+  0.45.1; this app at step 3 with `@udibo/oauth2` 0.46.0; Node.js 26.12.1;
+  PostgreSQL 18.1.
+- **Tenant:** a new tenant with this app registered as a confidential client
+  with the authorization code grant, JWT access tokens for the audience
+  `http://127.0.0.1:3000` and the callback `http://127.0.0.1:3000/callback`,
+  plus the two machine clients the behaviour tests use.
+- **Export:** `npm run export:users` wrote the two seed users, `alice` and
+  `bob`, at bcrypt cost 12, to a file with mode `0600`.
+- **Import:** `Imported 2 (0 identity link(s)), skipped 0 duplicate(s), 0
+  error(s).` Both users held their bcrypt hash and no Udibo password.
+- **Sign-in:** `alice` signed in through this app's `/login` at the tenant's
+  sign-in page with `alice-password`, with no reset and no other prompt.
+  `/home` showed "Signed in as alice", and `/secret` accepted an access token
+  issued for this app's audience. After that first sign-in her bcrypt hash
+  was gone and a Udibo password hash was stored in its place. Her second
+  sign-in worked, and a wrong password was refused.
+- **Import again:** `Imported 0 (0 identity link(s)), skipped 2
+  duplicate(s), 0 error(s).` `alice` kept her upgraded password.
+- **Retire:** `npm run db:retire-users -- --confirm` dropped the users table.
+  Afterwards `alice` signed in again, and `bob` signed in for the first time,
+  his hash upgraded the same way.
+- **Refused usernames:** a separate synthetic file showed records without an
+  email refused for the usernames `carol@example.test`, `5555550123`,
+  `+1 555 555 0123`, `(555) 555-0123` and a 51-character name, and a second
+  record for a username already taken skipped as a duplicate.
+- **Behaviour tests:** `npm run test:behavior` against this tenant did not
+  pass: 9 passed and 12 failed. Udibo's sign-in page refuses a form post that
+  carries no `Origin` header with `403 Cross-site request rejected`; browsers
+  send that header, and the tests' form filler does not. With the header
+  added to that one request, 20 passed and the access-token expiry test was
+  skipped, because the tenant's access tokens live an hour.
 
 ### Move the clients
 
