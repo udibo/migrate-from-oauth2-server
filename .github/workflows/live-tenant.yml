@@ -1,0 +1,66 @@
+name: Live tenant
+
+# Runs the behaviour tests against a Udibo test tenant instead of the local
+# identity provider. The tenant holds synthetic users only. Every value comes
+# from the repository's secrets; see "Test against a Udibo tenant" in the
+# README. Without them the job reports that it skipped and passes.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-tenant
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test against the Udibo test tenant
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      AUTH_ISSUER: ${{ secrets.UDIBO_ISSUER }}
+      AUTH_CLIENT_ID: ${{ secrets.UDIBO_CLIENT_ID }}
+      AUTH_CLIENT_SECRET: ${{ secrets.UDIBO_CLIENT_SECRET }}
+      AUTH_REDIRECT_URI: ${{ secrets.UDIBO_REDIRECT_URI }}
+      AUTH_AUDIENCE: ${{ secrets.UDIBO_AUDIENCE }}
+      TEST_USERNAME: ${{ secrets.UDIBO_TEST_USERNAME }}
+      TEST_PASSWORD: ${{ secrets.UDIBO_TEST_PASSWORD }}
+      TEST_MACHINE_CLIENT_ID: ${{ secrets.UDIBO_MACHINE_CLIENT_ID }}
+      TEST_MACHINE_CLIENT_SECRET: ${{ secrets.UDIBO_MACHINE_CLIENT_SECRET }}
+      TEST_OTHER_AUDIENCE_CLIENT_ID: ${{ secrets.UDIBO_OTHER_AUDIENCE_CLIENT_ID }}
+      TEST_OTHER_AUDIENCE_CLIENT_SECRET: ${{ secrets.UDIBO_OTHER_AUDIENCE_CLIENT_SECRET }}
+      SESSION_SECRET: ci-only-secret
+    steps:
+      - name: Check the tenant is configured
+        id: configured
+        run: |
+          missing=""
+          for name in AUTH_ISSUER AUTH_CLIENT_ID AUTH_CLIENT_SECRET AUTH_REDIRECT_URI AUTH_AUDIENCE \
+            TEST_USERNAME TEST_PASSWORD TEST_MACHINE_CLIENT_ID TEST_MACHINE_CLIENT_SECRET \
+            TEST_OTHER_AUDIENCE_CLIENT_ID TEST_OTHER_AUDIENCE_CLIENT_SECRET; do
+            if [ -z "${!name}" ]; then missing="$missing $name"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::notice title=Live tenant skipped::No Udibo test tenant is configured (missing:$missing). Add the UDIBO_* repository secrets listed in the README."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.configured.outputs.ready == 'true'
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - if: steps.configured.outputs.ready == 'true'
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          cache: npm
+      - if: steps.configured.outputs.ready == 'true'
+        run: npm ci
+      - if: steps.configured.outputs.ready == 'true'
+        run: npm test
