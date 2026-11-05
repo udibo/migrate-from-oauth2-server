@@ -520,11 +520,15 @@ The order matters, and each part below follows it:
 
 - **Usernames must be unique.** The upstream schema does not enforce it.
   Udibo usernames are unique per tenant, so the import cannot bring in two
-  users with the same username. Find any before you export, and resolve them
-  with the users concerned:
+  users with the same username. The import also trims leading and trailing
+  spaces, so `alice` and `alice ` collide too. Find any before you export, and
+  resolve them with the users concerned:
 
   ```sql
-  SELECT username, count(*) FROM users GROUP BY username HAVING count(*) > 1;
+  SELECT regexp_replace(username, '^\s+|\s+$', '', 'g') AS username, count(*)
+  FROM users
+  GROUP BY 1
+  HAVING count(*) > 1;
   ```
 
   If you leave one in, the import keeps the first record with that username
@@ -733,11 +737,16 @@ var model = require('./model'); // model.js from the step-1-udibo-package tag
 
 var udiboTokens = new JwksTokenReader({ issuer: issuer, audience: audience, getClient: getClient, getUser: getUser });
 var stepOneTokens = new model.PostgresTokenService(); // reads the step-1 database
+var stepOneClients = ['example-client', 'example-machine']; // the step-1 clients this API serves
+
+function forThisApi(token) {
+  return token && stepOneClients.includes(token.client.id) ? token : undefined;
+}
 
 var tokenReader = {
   getToken: function(accessToken) {
     return udiboTokens.getToken(accessToken).then(function(token) {
-      return token || stepOneTokens.getToken(accessToken);
+      return token || stepOneTokens.getToken(accessToken).then(forThisApi);
     });
   }
 };
@@ -751,6 +760,11 @@ passes its `JwksTokenReader`. Return `tokenReader` as the `tokenService` from
 - **Udibo's reader goes first.** It checks a JWT locally, and it returns
   `undefined` for an opaque step-1 token without a network call, so only
   tokens Udibo did not issue reach the database.
+- **Step-1 tokens name no audience.** Every step-1 token is good at every
+  API that chains its reader, whichever client it was issued to. Udibo's
+  reader checks the audience; for the step-1 branch, `forThisApi` checks the
+  token's client against a list of the clients this API serves. Leave it
+  out only if every step-1 client may call every one of your APIs.
 - **The second reader needs the step-1 database,** the same one the step-1
   server writes. Step 1's introspection endpoint is no substitute: it answers
   a client only about the client's own tokens, so an API cannot ask it about
