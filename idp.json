@@ -1,0 +1,50 @@
+{
+  "port": 9000,
+  "consent": "auto",
+  "scopesSupported": ["openid", "profile"],
+  "accessTokenLifetime": 300,
+  "grants": {
+    "authorization_code": true,
+    "client_credentials": true,
+    "refresh_token": false,
+    "password": false
+  },
+  "users": [
+    {
+      "id": "2f0e5a8c-6a8e-4c5e-9a4e-5a6f1c2b3d01",
+      "username": "alice",
+      "password": "alice-password",
+      "claims": { "name": "Alice Example" }
+    },
+    {
+      "id": "2f0e5a8c-6a8e-4c5e-9a4e-5a6f1c2b3d02",
+      "username": "bob",
+      "password": "bob-password",
+      "claims": { "name": "Bob Example" }
+    }
+  ],
+  "clients": [
+    {
+      "id": "example-client",
+      "secret": "example-secret",
+      "redirectUris": ["http://127.0.0.1:3000/callback", "http://127.0.0.1:3000/public"],
+      "grants": ["authorization_code"],
+      "accessTokenFormat": "jwt",
+      "audience": "http://127.0.0.1:3000"
+    },
+    {
+      "id": "example-machine",
+      "secret": "example-machine-secret",
+      "grants": ["client_credentials"],
+      "accessTokenFormat": "jwt",
+      "audience": "http://127.0.0.1:3000"
+    },
+    {
+      "id": "other-api-machine",
+      "secret": "other-api-machine-secret",
+      "grants": ["client_credentials"],
+      "accessTokenFormat": "jwt",
+      "audience": "https://other-api.example.test"
+    }
+  ]
+}
