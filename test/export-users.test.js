@@ -5,10 +5,12 @@
 
 var assert = require('node:assert/strict');
 var childProcess = require('node:child_process');
+var crypto = require('node:crypto');
 var fs = require('node:fs');
 var os = require('node:os');
 var path = require('node:path');
 var test = require('node:test');
+var timers = require('node:timers/promises');
 var bcrypt = require('bcryptjs');
 var pg = require('pg');
 var exporter = require('../scripts/export-users');
@@ -34,6 +36,27 @@ function readRecords(file) {
 
 var directory;
 var client;
+var schemas = [];
+
+async function schemaWithUsers(count) {
+  var schema = 'export_users_' + crypto.randomBytes(6).toString('hex');
+  schemas.push(schema);
+  await client.query('CREATE SCHEMA ' + schema);
+  await client.query('CREATE TABLE ' + schema + '.users (id uuid PRIMARY KEY, username text NOT NULL, password text NOT NULL)');
+  await client.query('INSERT INTO ' + schema + ".users SELECT gen_random_uuid(), 'user-' || n, md5(random()::text) FROM generate_series(1, $1) AS n", [count]);
+  return schema;
+}
+
+function hasRecord(file) {
+  try {
+    return fs.readFileSync(file, 'utf8').includes('\n');
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      return false;
+    }
+    throw error;
+  }
+}
 
 test.before(async function() {
   if (!process.env.DATABASE_URL) {
@@ -45,6 +68,9 @@ test.before(async function() {
 });
 
 test.after(async function() {
+  for (var schema of schemas) {
+    await client.query('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE');
+  }
   await client.end();
   fs.rmSync(directory, { recursive: true, force: true });
 });
@@ -114,6 +140,7 @@ test('removes the file when the export fails part way', async function() {
 
   await assert.rejects(exporter.exportUsers(failing, file, { cost: 10 }));
   assert.equal(fs.existsSync(file), false);
+  assert.equal(fs.existsSync(file + '.partial'), false);
 });
 
 test('accepts only bcrypt costs from 10 to 12, the most Udibo imports', async function() {
@@ -135,4 +162,33 @@ test('needs an output file and never falls back to stdout', function() {
   assert.equal(run.status, 2);
   assert.equal(run.stdout, '');
   assert.match(run.stderr, /Usage: npm run export:users -- <file>/);
+});
+
+test('leaves no file behind when interrupted with Ctrl-C part way', async function() {
+  var schema = await schemaWithUsers(200);
+  var file = path.join(directory, 'interrupted.ndjson');
+  var env = Object.assign({}, process.env, { PGOPTIONS: '-c search_path=' + schema });
+  var child = childProcess.spawn(process.execPath, [SCRIPT, file], { env: env, stdio: 'ignore' });
+  var exited = new Promise(function(resolve) {
+    child.once('exit', function(code, signal) {
+      resolve({ code: code, signal: signal });
+    });
+  });
+
+  try {
+    var deadline = Date.now() + 20000;
+    while (!hasRecord(file) && !hasRecord(file + '.partial')) {
+      assert.ok(Date.now() < deadline, 'the export wrote no record within 20 seconds');
+      assert.equal(child.exitCode, null, 'the export finished before it could be interrupted');
+      await timers.setTimeout(50);
+    }
+    child.kill('SIGINT');
+    var result = await exited;
+
+    assert.notEqual(result.code, 0);
+    assert.equal(fs.existsSync(file), false, 'the interrupted export left ' + file);
+    assert.equal(fs.existsSync(file + '.partial'), false, 'the interrupted export left ' + file + '.partial');
+  } finally {
+    child.kill();
+  }
 });
