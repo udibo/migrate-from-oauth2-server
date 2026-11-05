@@ -1,26 +1,22 @@
-
 /**
  * Module dependencies.
  */
 
-var bodyParser = require('body-parser');
-var crypto = require('node:crypto');
 var express = require('express');
-var ExpressAuthorizationServer = require('@udibo/oauth2/express/authorization-server').ExpressAuthorizationServer;
+var oauthClient = require('@udibo/oauth2/client');
 var ExpressResourceServer = require('@udibo/oauth2/express/resource-server').ExpressResourceServer;
-var grants = require('@udibo/oauth2/server/authorization');
+var JwksTokenReader = require('@udibo/oauth2/server/resource').JwksTokenReader;
 var render = require('co-views')('views', { map: { html: 'ejs' } });
 var session = require('express-session');
-var util = require('util');
-var model = require('./model');
 
-// Create an Express application.
-var app = express();
+var MAX_PENDING_SIGN_INS = 10;
 
-// Read a token lifetime in seconds from the environment.
-function lifetime(value, fallback) {
-  var seconds = Number(value);
-  return seconds > 0 ? seconds : fallback;
+function required(name) {
+  var value = process.env[name];
+  if (!value) {
+    throw new Error('Set ' + name + ' (see .env.example)');
+  }
+  return value;
 }
 
 // Return a path on this site, or nothing for a value that would leave it.
@@ -28,8 +24,12 @@ function localPath(value) {
   var placeholder = 'http://local.invalid';
   var url;
 
+  if (typeof value !== 'string' || !value) {
+    return;
+  }
+
   try {
-    url = new URL(typeof value === 'string' ? value : '', placeholder);
+    url = new URL(value, placeholder);
   } catch (error) {
     return;
   }
@@ -42,60 +42,119 @@ function localPath(value) {
   return url.pathname + url.search;
 }
 
-function loginRedirect(returnTo) {
-  return new Response(null, {
-    status: 302,
-    headers: { location: util.format('/login?redirect=%s', encodeURIComponent(returnTo)) }
+// Pending sign-ins live in the browser's own session, so a callback is only
+// accepted from the browser that started it.
+function sessionAuthRequests(req) {
+  function pending() {
+    return req.session.authRequests || {};
+  }
+
+  function has(state) {
+    return Object.prototype.hasOwnProperty.call(pending(), state);
+  }
+
+  return {
+    get: function(state) {
+      return has(state) ? pending()[state] : null;
+    },
+    set: function(state, record) {
+      var records = req.session.authRequests = pending();
+      var states = Object.keys(records);
+      states.slice(0, Math.max(0, states.length - MAX_PENDING_SIGN_INS + 1)).forEach(function(old) {
+        delete records[old];
+      });
+      records[state] = record;
+    },
+    take: function(state) {
+      if (!has(state)) {
+        return null;
+      }
+      var record = pending()[state];
+      delete pending()[state];
+      return record;
+    },
+    delete: function(state) {
+      if (has(state)) {
+        delete pending()[state];
+      }
+    },
+    clear: function() {
+      delete req.session.authRequests;
+    }
+  };
+}
+
+function regenerate(req) {
+  return new Promise(function(resolve, reject) {
+    req.session.regenerate(function(error) {
+      return error ? reject(error) : resolve();
+    });
   });
 }
 
-var issuer = process.env.ISSUER || 'http://localhost:3000';
-var clientService = new model.PostgresClientService();
-var userService = new model.PostgresUserService();
-var tokenService = new model.PostgresTokenStore();
-var authorizationCodeService = new model.PostgresAuthorizationCodeService({
-  lifetime: lifetime(process.env.AUTHORIZATION_CODE_LIFETIME, 5 * 60)
-});
-var services = {
-  clientService: clientService,
-  tokenService: tokenService,
-  authorizationCodeService: authorizationCodeService,
-  tokenPolicy: model.tokenPolicy({
-    accessTokenLifetime: lifetime(process.env.ACCESS_TOKEN_LIFETIME, 60 * 60),
-    refreshTokenLifetime: lifetime(process.env.REFRESH_TOKEN_LIFETIME, 60 * 60 * 24 * 14),
-    defaultScope: 'account'
-  }),
-  tokenGenerator: model.tokenGenerator()
-};
+function destroy(req) {
+  return new Promise(function(resolve, reject) {
+    req.session.destroy(function(error) {
+      return error ? reject(error) : resolve();
+    });
+  });
+}
 
-var oauth = new ExpressAuthorizationServer({
-  resolve: function() {
-    return {
-      services: services,
-      issuer: issuer,
-      authorizationEndpoint: issuer + '/oauth/authorize',
-      tokenEndpoint: issuer + '/oauth/token',
-      revocationEndpoint: issuer + '/oauth/revoke',
-      introspectionEndpoint: issuer + '/oauth/introspect'
-    };
+var issuer = required('AUTH_ISSUER');
+var postLogoutRedirectUri = process.env.AUTH_POST_LOGOUT_REDIRECT_URI;
+
+// The identity provider signs users in; this app is one of its clients.
+var client = new oauthClient.DirectClient({
+  issuer: issuer,
+  clientId: required('AUTH_CLIENT_ID'),
+  clientSecret: required('AUTH_CLIENT_SECRET'),
+  redirectUri: required('AUTH_REDIRECT_URI'),
+  scope: process.env.AUTH_SCOPE || 'openid profile'
+});
+
+// /secret accepts the provider's JWT access tokens issued for this API.
+var tokenReader = new JwksTokenReader({
+  issuer: issuer,
+  audience: required('AUTH_AUDIENCE'),
+  getClient: function(claims) {
+    return { id: String(claims.client_id) };
   },
-  canIntrospectToken: function(client, token) {
-    return client.confidential === true && client.id === token.client.id;
-  },
-  grants: {
-    authorizationCode: new grants.AuthorizationCodeGrant({ allowRefreshToken: true }),
-    refreshToken: new grants.RefreshTokenGrant(),
-    clientCredentials: new grants.ClientCredentialsGrant()
+  getUser: function(claims) {
+    return { id: claims.sub };
   }
 });
 
 var resource = new ExpressResourceServer({
   resolve: function() {
-    return { services: { tokenService: tokenService } };
-  }
+    return { services: { tokenService: tokenReader } };
+  },
+  realm: 'migrate-from-oauth2-server'
 });
 
-// Remember the signed-in user between the login and consent pages.
+function userInfo(accessToken) {
+  return client.discover().then(function(metadata) {
+    if (!metadata.userinfo_endpoint) {
+      throw new Error('The identity provider advertises no userinfo_endpoint');
+    }
+    return fetch(metadata.userinfo_endpoint, { headers: { authorization: 'Bearer ' + accessToken } });
+  }).then(function(response) {
+    if (!response.ok) {
+      throw new Error('userinfo answered ' + response.status);
+    }
+    return response.json();
+  });
+}
+
+class NoAuthorizationCode extends Error {}
+
+function signInFailed(res) {
+  return res.status(400).send('Sign-in did not complete. Start again from the sign-in page.');
+}
+
+// Create an Express application.
+var app = express();
+
+// Remember the signed-in user, and the sign-ins this browser has started.
 app.use(session({
   secret: process.env.SESSION_SECRET || 'development-only-secret',
   resave: false,
@@ -103,95 +162,95 @@ app.use(session({
   cookie: { httpOnly: true, sameSite: 'lax' }
 }));
 
-app.use('/oauth', oauth.routes({
-  authenticateUser: function(req) {
-    var signedIn = req.session.user;
-    return (signedIn ? userService.get(signedIn.id) : Promise.resolve()).then(function(user) {
-      return user ? { user: user } : loginRedirect(req.originalUrl);
-    });
-  },
-  handleConsent: function(req, res, client, requestedScope, user) {
-    var scope = requestedScope ? requestedScope.toString() : '';
-    var pending = req.session.consent;
-
-    if (pending && pending.approved && pending.userId === user.id && pending.clientId === client.id &&
-        pending.scope === scope && pending.returnTo === req.originalUrl) {
-      delete req.session.consent;
-      return Promise.resolve({ approved: true });
-    }
-
-    req.session.consent = {
-      id: crypto.randomUUID(),
-      userId: user.id,
-      clientId: client.id,
-      scope: scope,
-      returnTo: req.originalUrl,
-      approved: false
-    };
-
-    return render('authorize', {
-      clientId: client.id,
-      requestedScope: scope,
-      consent: req.session.consent.id
-    }).then(function(html) {
-      return new Response(html, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
-    });
-  }
-}));
-
-app.get('/.well-known/oauth-authorization-server', oauth.metadataHandler());
-
-// Add body parser.
-app.use(bodyParser.json());
-app.use(bodyParser.urlencoded({ extended: false }));
-
-app.post('/oauth/consent', function(req, res) {
-  var pending = req.session.consent;
-
-  if (!req.session.user) {
-    return res.redirect('/login');
-  }
-
-  if (!pending || pending.id !== req.body.consent || pending.userId !== req.session.user.id) {
-    return res.status(400).send('This consent request has expired. Start again from the application.');
-  }
-
-  pending.approved = true;
-  return res.redirect(pending.returnTo);
+// Start a sign-in at the identity provider, with PKCE and state.
+app.get('/login', function(req, res, next) {
+  return client.login({
+    returnTo: localPath(req.query.redirect) || '/home',
+    authRequestStorage: sessionAuthRequests(req)
+  }).then(function(redirect) {
+    res.redirect(redirect.url);
+  }).catch(next);
 });
 
-// Get login.
-app.get('/login', function(req, res, next) {
-  return render('login', {
-    redirect: req.query.redirect || '/home'
-  }).then(function(html) {
+// Finish a sign-in the identity provider sent back.
+app.get('/callback', function(req, res, next) {
+  var params = new URL(req.originalUrl, 'http://local.invalid').searchParams;
+  var code = params.get('code');
+  var state = params.get('state');
+  var authRequests = sessionAuthRequests(req);
+
+  return client.verifyAuthorizationResponseIssuer(params)
+    .then(function() {
+      if (!code || !state || params.has('error')) {
+        if (state) {
+          authRequests.delete(state);
+        }
+        throw new NoAuthorizationCode();
+      }
+      return client.exchangeAuthorizationCode(code, state, { authRequestStorage: authRequests });
+    })
+    .then(function(result) {
+      return userInfo(result.tokens.accessToken).then(function(claims) {
+        return { result: result, claims: claims };
+      });
+    }, function(error) {
+      if (error instanceof NoAuthorizationCode || oauthClient.isOAuth2Error(error)) {
+        return undefined;
+      }
+      throw error;
+    })
+    .then(function(signedIn) {
+      if (!signedIn) {
+        return signInFailed(res);
+      }
+
+      // Start a new session at sign-in so an earlier session id cannot be reused.
+      return regenerate(req).then(function() {
+        req.session.user = {
+          id: signedIn.claims.sub,
+          username: signedIn.claims.preferred_username || signedIn.claims.sub
+        };
+        req.session.idToken = signedIn.result.tokens.idToken;
+        res.redirect(localPath(signedIn.result.returnTo) || '/home');
+      });
+    })
+    .catch(next);
+});
+
+app.get('/home', function(req, res, next) {
+  if (!req.session.user) {
+    return res.redirect('/login?redirect=' + encodeURIComponent('/home'));
+  }
+  return render('home', { username: req.session.user.username }).then(function(html) {
     res.send(html);
   }, next);
 });
 
-// Post login.
-app.post('/login', function(req, res, next) {
-  return userService.getAuthenticated(req.body.username, req.body.password).then(function(user) {
-    if (!user) {
-      return render('login', {
-        redirect: req.body.redirect
-      }).then(function(html) {
-        res.status(401).send(html);
-      });
-    }
+// Sign out of this app, then of the identity provider when it says how.
+app.post('/logout', function(req, res, next) {
+  var idToken = req.session.idToken;
 
-    // Start a new session at sign-in so an earlier session id cannot be reused.
-    return req.session.regenerate(function(error) {
-      if (error) {
-        return next(error);
+  return destroy(req)
+    .then(function() {
+      res.clearCookie('connect.sid', { httpOnly: true, sameSite: 'lax' });
+      return client.discover();
+    })
+    .then(function() {
+      var endSession = client.endSessionEndpoint;
+      if (!endSession) {
+        return res.redirect('/public');
       }
-
-      req.session.user = { id: user.id };
-
-      // Successful logins should send the user back to /oauth/authorize.
-      return res.redirect(localPath(req.body.redirect) || '/home');
-    });
-  }).catch(next);
+      var url = new URL(endSession);
+      url.searchParams.set('client_id', client.clientId);
+      if (idToken) {
+        url.searchParams.set('id_token_hint', idToken);
+      }
+      if (postLogoutRedirectUri) {
+        url.searchParams.set('post_logout_redirect_uri', postLogoutRedirectUri);
+      }
+      return res.redirect(url.href);
+    })
+    .catch(next);
 });
 
 // Get secret.
