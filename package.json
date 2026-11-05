@@ -9,13 +9,15 @@
     "start": "node --env-file-if-exists=.env index.js",
     "db:setup": "node scripts/setup-db.js",
     "db:migrate": "node scripts/migrate-db.js",
-    "test": "node --test --test-concurrency=1 \"test/*.test.js\""
+    "test": "node --test --test-concurrency=1 \"test/*.test.js\"",
+    "export:users": "node scripts/export-users.js"
   },
   "engines": {
     "node": ">=22.12"
   },
   "dependencies": {
     "@udibo/oauth2": "0.114.2",
+    "bcryptjs": "3.0.3",
     "co-views": "2.1.0",
     "ejs": "5.0.2",
     "express": "4.22.3",
