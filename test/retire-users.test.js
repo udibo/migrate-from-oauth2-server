@@ -80,3 +80,54 @@ test('drops the users table from the command line with --confirm', async functio
   var seeded = await admin.query("SELECT to_regclass('users') IS NOT NULL AS present");
   assert.equal(seeded.rows[0].present, true, 'the seeded users table outside the scratch schema was dropped');
 });
+
+function canReadRelationFiles() {
+  return admin.query("SELECT rolsuper OR pg_has_role(current_user, 'pg_read_server_files', 'MEMBER') AS allowed FROM pg_roles WHERE rolname = current_user")
+    .then(function(result) {
+      return result.rows[0].allowed;
+    });
+}
+
+async function statisticFilesHolding(passwords) {
+  var files = await admin.query(
+    "SELECT c.relname, pg_read_binary_file(pg_relation_filepath(c.oid)) AS bytes FROM pg_class c " +
+    "WHERE c.oid = 'pg_catalog.pg_statistic'::regclass " +
+    "OR c.oid = (SELECT reltoastrelid FROM pg_class WHERE oid = 'pg_catalog.pg_statistic'::regclass) " +
+    "OR c.oid IN (SELECT indexrelid FROM pg_index WHERE indrelid = (SELECT reltoastrelid FROM pg_class WHERE oid = 'pg_catalog.pg_statistic'::regclass))"
+  );
+  return passwords.filter(function(password) {
+    var needle = Buffer.from(password, 'utf8');
+    return files.rows.some(function(row) {
+      return row.bytes.includes(needle);
+    });
+  });
+}
+
+test('leaves no password that ANALYZE copied into pg_statistic in its files, even with live statistics stored after them', async function(t) {
+  if (!(await canReadRelationFiles())) {
+    t.skip('reading relation files needs a superuser or the pg_read_server_files role');
+    return;
+  }
+
+  var schema = await scratchSchema();
+  await admin.query('INSERT INTO ' + schema + ".users SELECT gen_random_uuid(), 'user-' || n, md5(random()::text) FROM generate_series(1, 300) AS n");
+  await admin.query('ANALYZE ' + schema + '.users');
+  await admin.query('CREATE TABLE ' + schema + '.kept_after (value text NOT NULL)');
+  await admin.query('INSERT INTO ' + schema + '.kept_after SELECT md5(random()::text) || md5(random()::text) FROM generate_series(1, 300)');
+  await admin.query('ANALYZE ' + schema + '.kept_after');
+  await admin.query('CHECKPOINT');
+  var passwords = (await admin.query('SELECT password FROM ' + schema + '.users')).rows.map(function(row) {
+    return row.password;
+  });
+  assert.ok((await statisticFilesHolding(passwords)).length > 0, 'ANALYZE put no password in pg_statistic, so this test proves nothing');
+
+  var client = new pg.Client({ connectionString: process.env.DATABASE_URL, options: '-c search_path=' + schema });
+  await client.connect();
+  try {
+    await retire.retireUsers(client);
+  } finally {
+    await client.end();
+  }
+
+  assert.deepEqual(await statisticFilesHolding(passwords), []);
+});
