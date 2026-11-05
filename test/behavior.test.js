@@ -307,6 +307,14 @@ function storedSession(store, cookie) {
   });
 }
 
+function storeSession(store, cookie, value) {
+  return new Promise(function(resolve, reject) {
+    store.set(sessionId(cookie), value, function(error) {
+      return error ? reject(error) : resolve();
+    });
+  });
+}
+
 // How many sessions the store still holds in memory, read without touching
 // them: reading a session is itself what makes some stores drop an expired
 // one, and nothing reads an abandoned session.
@@ -318,6 +326,13 @@ function heldSessions(store) {
     return Object.keys(store.sessions).length;
   }
   throw new Error('Teach heldSessions to count this session store');
+}
+
+function pendingReturnTo(session) {
+  var records = session.authRequests;
+  var states = Object.keys(records);
+  assert.equal(states.length, 1);
+  return records[states[0]].returnTo;
 }
 
 test.before(function() {
@@ -429,6 +444,46 @@ test('only returns to a path on this site after sign-in', function() {
   })).then(function(locations) {
     assert.deepEqual(locations, ['/home', '/home', '/home', '/home', '/home', '/home', '/home', '/public?from=login']);
   });
+});
+
+test('records only a path on this site as where to return after sign-in', function() {
+  var store = require('../index.js').locals.sessionStore;
+  var targets = ['//evil.example/', 'https://evil.example/', '/x/..//evil.example/', '/public?from=login'];
+  return Promise.all(targets.map(function(target) {
+    return get('/login?redirect=' + encodeURIComponent(target)).then(function(response) {
+      assert.equal(response.status, 302);
+      return storedSession(store, sessionCookie(response));
+    }).then(pendingReturnTo);
+  })).then(function(recorded) {
+    assert.deepEqual(recorded, ['/home', '/home', '/home', '/public?from=login']);
+  });
+});
+
+test('returns only to a path on this site after sign-in, whatever the pending sign-in recorded', function() {
+  var store = require('../index.js').locals.sessionStore;
+  var cookie;
+  var authorization;
+  return get('/login?redirect=%2Fpublic')
+    .then(function(response) {
+      cookie = sessionCookie(response);
+      authorization = response.headers.get('location');
+      return storedSession(store, cookie);
+    })
+    .then(function(session) {
+      var states = Object.keys(session.authRequests);
+      session.authRequests[states[0]].returnTo = '//evil.example/';
+      return storeSession(store, cookie, session);
+    })
+    .then(function() {
+      return atProvider(authorization, provider.user);
+    })
+    .then(function(callback) {
+      return get('/callback' + callback.search, cookie);
+    })
+    .then(function(response) {
+      assert.equal(response.status, 302);
+      assert.equal(response.headers.get('location'), '/home');
+    });
 });
 
 test('drops the sessions of sign-ins that were started and never finished once their lifetime passes', function() {
