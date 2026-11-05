@@ -334,7 +334,10 @@ and keep `.env` out of version control.
 | `AUTH_AUDIENCE` | The audience the provider puts on access tokens for this API. `/secret` refuses a token for any other. |
 | `AUTH_SCOPE` | Optional. The scope the app signs in with; `openid profile` by default. |
 | `AUTH_POST_LOGOUT_REDIRECT_URI` | Optional. Where the provider sends the browser after sign-out, when it supports that. It must be registered for the client. |
-| `SESSION_SECRET` | Signs the session cookie. Anything long and random outside a local run. |
+| `SESSION_SECRET` | Required. Signs the session cookie. Long and random, and different in every environment. |
+| `SESSION_TTL_SECONDS` | Optional. How long a signed-in session lasts; eight hours by default. See [Sessions](#sessions). |
+| `TRUST_PROXY` | Optional. Set it when a proxy in front of the app terminates TLS, to what Express's [`trust proxy`](https://expressjs.com/en/guide/behind-proxies.html) setting takes: `loopback`, a hop count such as `1`, or the proxy's addresses. |
+| `NODE_ENV` | Set it to `production` outside a local run. |
 | `PORT` | The port to listen on; 3000 by default. |
 
 ### Run it against the local identity provider
@@ -405,6 +408,27 @@ link or an image on another page cannot sign a user out, and the
 provider: a revoked access token keeps working until it expires. Keep access
 tokens short-lived.
 
+### Sessions
+
+The app keeps sessions in memory with
+[`memorystore`](https://github.com/roccomuso/memorystore), which drops each
+session once its lifetime has passed and checks for expired ones every minute.
+A session that only waits for a sign-in to finish lives ten minutes, as long
+as a pending sign-in may. A signed-in session lives `SESSION_TTL_SECONDS` from
+sign-in. Step 2 uses an in-memory store, not a Postgres one, because the app
+no longer connects to a database, and this store needs no connection of its
+own.
+
+The session cookie is `HttpOnly` and `SameSite=Lax`, and `Secure` whenever
+`AUTH_REDIRECT_URI` is an `https` URL. Behind a proxy that terminates TLS, the
+app sees plain HTTP unless `TRUST_PROXY` lets it read the proxy's
+`X-Forwarded-Proto`; without it, `express-session` will not send a `Secure`
+cookie, and sign-in cannot finish.
+
+An unexpected error gets a `500` with a fixed message, and the details go to
+the log. Set `NODE_ENV=production` as well, as Express recommends for any
+production deployment.
+
 ### Protocol changes the behaviour tests record
 
 The behaviour tests now sign in through the provider, filling in its sign-in
@@ -443,12 +467,20 @@ New at step 2:
   token, and a missing token, with `WWW-Authenticate: Bearer`.
 - Sign-out ends the session and follows the provider's end-session endpoint
   when there is one; a `GET` does not sign out.
+- The return path is checked twice, each check with its own test: when
+  `/login` records it, and again when the callback follows it.
+- Sessions of sign-ins started and never finished are dropped once their
+  lifetime passes, and the session cookie is `Secure` when the app is served
+  over `https`.
+- An unexpected error is answered with a fixed message.
 
 ### What step 2 still keeps
 
-- **Sessions live in `express-session`'s in-memory store**, and pending
-  sign-ins live in the session. Use a shared session store before running more
-  than one instance.
+- **Sessions live in the app's memory.** They expire and are dropped, but a
+  restart signs everyone out, and instances do not share them: use a shared
+  session store before running more than one instance. Every anonymous visit
+  to `/login` holds a session for up to ten minutes, so put a rate limit in
+  front of `/login` on a public deployment.
 - **The database still holds step 1's users with plain-text passwords**, until
   step 3 imports them.
 
