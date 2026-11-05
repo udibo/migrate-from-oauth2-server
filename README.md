@@ -670,12 +670,12 @@ sending the file, so it shows what the import does, not the hand-off.
   email refused for the usernames `carol@example.test`, `5555550123`,
   `+1 555 555 0123`, `(555) 555-0123` and a 51-character name, and a second
   record for a username already taken skipped as a duplicate.
-- **Behaviour tests:** `npm run test:behavior` against this tenant did not
-  pass: 9 passed and 12 failed. Udibo's sign-in page refuses a form post that
-  carries no `Origin` header with `403 Cross-site request rejected`; browsers
-  send that header, and the tests' form filler does not. With the header
-  added to that one request, 20 passed and the access-token expiry test was
-  skipped, because the tenant's access tokens live an hour.
+- **Behaviour tests:** `npm run test:behavior` against this tenant: 20
+  passed, and the access-token expiry test was skipped, because the tenant's
+  access tokens live an hour. Udibo's sign-in page refuses a form post with no
+  `Origin` header (`403 Cross-site request rejected`), as a browser always
+  sends one, so the tests' form filler sends `Origin` and `Referer` like a
+  browser does.
 
 ### Move the clients
 
