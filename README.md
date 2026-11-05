@@ -520,6 +520,7 @@ and passes without running the tests.
 | --- | --- | --- | --- | --- |
 | `step-0-upstream` | 22 and 24 (CI), 26 (local) | 17 (CI), 18 (local) | — | 2026-11-03 |
 | `step-1-udibo-package` | 26 (local) | 16 (local) | 0.99.2 | 2026-12-05 |
+| `step-2-udibo-idp` | 26 (local) | — | 0.99.2 | 2026-12-05 |
 
 ## The upstream example's README
 
