@@ -63,4 +63,4 @@ jobs:
       - if: steps.configured.outputs.ready == 'true'
         run: npm ci
       - if: steps.configured.outputs.ready == 'true'
-        run: npm test
+        run: npm run test:behavior
