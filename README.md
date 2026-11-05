@@ -578,17 +578,21 @@ The file holds no password, but it holds a hash of every one, and anyone with
 the file can try guesses against those hashes offline; weak passwords fall
 first. The export:
 
-- creates the file with mode `0600`, readable by its owner only;
+- writes the records to `<file>.partial`, created with mode `0600` and
+  readable by its owner only, and moves it to `<file>` only once every user
+  is written;
 - refuses a path that already exists, rather than overwriting it or taking
   on its permissions;
-- never writes the records to the terminal, and removes the file if the export
-  fails part way.
+- never writes the records to the terminal, and removes the partial file if
+  the export fails or is interrupted with Ctrl-C (`SIGINT`) or `SIGTERM`. A
+  `SIGKILL`, or the machine stopping, can still leave `<file>.partial`
+  behind: delete it before you run the export again.
 
 Write it outside the repository and anything that syncs or backs up
 automatically, and send it only through the channel Udibo gives you for the
 import, not by email or chat. Once the import is verified, delete the file and
-every copy made on the way. The repository's `.gitignore` ignores `*.ndjson`,
-in case one is written inside it.
+every copy made on the way. The repository's `.gitignore` ignores `*.ndjson`
+and `*.ndjson.partial`, in case one is written inside it.
 
 ### Import the file
 
@@ -783,8 +787,8 @@ New at step 3:
 - No plain-text password reaches the file, the terminal or the error
   output.
 - The file is created with mode `0600`, an existing file is left as it was,
-  a failed export leaves no file behind, and a bcrypt cost outside 10 to 12
-  is refused.
+  a failed export and one interrupted with Ctrl-C leave no file behind, and
+  a bcrypt cost outside 10 to 12 is refused.
 - The export needs an output path, and writes nothing to stdout without one.
 - Retiring drops the users table only with `--confirm`, and a second run
   fails because there is nothing left to drop.
