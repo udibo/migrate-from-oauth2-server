@@ -500,8 +500,9 @@ The order matters, and each part below follows it:
 3. [Verify](#verify-the-import) that imported users sign in.
 4. [Move the clients](#move-the-clients) to their new registrations, one at a
    time.
-5. [Drop](#retire-the-local-passwords) the users table, and with it the
-   plain-text passwords, once nothing signs users in from it.
+5. [Drop](#retire-the-local-passwords) the users table, and the copies of its
+   plain-text passwords in PostgreSQL's statistics, once nothing signs users
+   in from it.
 
 ### Before you export
 
@@ -758,10 +759,18 @@ any more, drop it:
 npm run db:retire-users -- --confirm
 ```
 
-It drops the `users` table, with every plain-text password and the index that
-held them, then runs `CHECKPOINT`, which needs a superuser or the
-`pg_checkpoint` role. Without `--confirm` it drops nothing, and when there is
-no users table it says so and fails.
+It drops the `users` table and the index that held its passwords. `ANALYZE`,
+which PostgreSQL's autovacuum also runs, copies a sample of each column into
+`pg_statistic`: about a hundred passwords, in plain text. Dropping the table
+leaves those copies on disk as dead rows, so the command then rewrites
+`pg_statistic` with `VACUUM FULL`, and runs `CHECKPOINT` so PostgreSQL
+removes the old files. `VACUUM FULL` of `pg_statistic` needs a superuser, or
+on PostgreSQL 17 and later the `MAINTAIN` privilege or the `pg_maintain`
+role; `CHECKPOINT` needs a superuser or the `pg_checkpoint` role. When the
+role may not run either one, the command says so; run
+`VACUUM FULL pg_statistic;` and `CHECKPOINT;` yourself as one. Without
+`--confirm` it drops nothing, and when there is no users table it says so and
+fails.
 
 Why this order:
 
@@ -773,9 +782,17 @@ Why this order:
 - **Then promptly.** Every day the table stays, it holds every password in
   plain text.
 
-Copies made before the drop still hold the passwords in plain text: database
-backups, WAL archives, and any dump. Destroy them as they leave your
-retention window, and do not restore one into a running system.
+The command removes the passwords from the live table and statistics files.
+Plain text can still survive outside them:
+
+- **Backups, base backups, WAL archives and dumps** taken before the
+  command ran hold every password in plain text. Destroy them as they leave
+  your retention window, and do not restore one into a running system.
+- **WAL segments** written before the checkpoint keep the plain text until
+  PostgreSQL recycles and overwrites them.
+- **The storage under the old files.** The files the drop and
+  `VACUUM FULL` replaced are deleted, but the disk blocks under them are not
+  wiped.
 
 ### What the tests cover
 
@@ -792,6 +809,10 @@ New at step 3:
 - The export needs an output path, and writes nothing to stdout without one.
 - Retiring drops the users table only with `--confirm`, and a second run
   fails because there is nothing left to drop.
+- After `ANALYZE` has copied passwords into `pg_statistic`, retiring leaves
+  none of them in its files. This test reads the relation files, so it is
+  skipped for a role that is neither a superuser nor a member of
+  `pg_read_server_files`.
 
 ## Test
 
