@@ -77,9 +77,11 @@ login page, and replaces `express-oauth-server` and `oauth2-server` with
 The app stays CommonJS. It loads the package, which is ESM only, with
 `require()`, and that is why it needs Node.js 22.12 or later.
 
-At its tag, step 1 pins `@udibo/oauth2` 0.45.0, the first release with the
-Express adapter (`@udibo/oauth2/express/*`). Step 2 moves to 0.46.0, the
-first release whose local identity provider issues JWT access tokens.
+At its tag, step 1 pins `@udibo/oauth2` 0.45.1. The Express adapter
+(`@udibo/oauth2/express/*`) arrived in 0.45.0, and 0.45.1 asks for consent on
+an authorize request without `scope`, which 0.45.0 skipped. Step 2 moves to
+0.46.0, the first release whose local identity provider issues JWT access
+tokens.
 
 ### Grants
 
@@ -877,7 +879,7 @@ and passes without running the tests.
 | Step | Node.js | PostgreSQL | `@udibo/oauth2` | Last run |
 | --- | --- | --- | --- | --- |
 | `step-0-upstream` | 22 and 24 (CI), 26 (local) | 17 (CI), 18 (local) | — | 2026-11-03 |
-| `step-1-udibo-package` | 26 (local) | 18 (local) | 0.45.0 | 2026-11-04 |
+| `step-1-udibo-package` | 26 (local) | 18 (local) | 0.45.1 | 2026-11-05 |
 | `step-2-udibo-idp` | 22 and 24 (CI), 26 (local) | — | 0.46.0 | 2026-11-05 |
 | `step-3-user-import` (not yet tagged) | 26 (local) | 18 (local) | 0.46.0 | 2026-11-05 |
 
