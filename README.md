@@ -848,8 +848,9 @@ With `AUTH_ISSUER` set, `npm run test:behavior` runs the behaviour tests against
 tenant needs:
 
 - the app's registration, as in [Point it at a Udibo tenant](#point-it-at-a-udibo-tenant),
-  with one difference: its callback URL is an `http` loopback URL, such as
-  `http://127.0.0.1:3000/callback`. The tests serve the app over plain HTTP on
+  with one difference: it is a **Development** application, whose callback
+  URL is an `http` loopback URL, such as `http://127.0.0.1:3000/callback`. A
+  Production application accepts only `https` callbacks for a web app. The tests serve the app over plain HTTP on
   `127.0.0.1`, and the app marks its session cookie `Secure` whenever the
   callback is `https`, so with an `https` callback no session survives and the
   sign-in tests fail;
