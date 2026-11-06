@@ -10,7 +10,7 @@
  * The records go to <file>.partial, created with mode 0600, which becomes
  * <file> only once every user is written; the command refuses a path that
  * already exists, and removes the partial file when it fails or is
- * interrupted (SIGINT, SIGTERM). It never writes the records to stdout.
+ * interrupted (SIGHUP, SIGINT, SIGTERM). It never writes the records to stdout.
  */
 
 var fs = require('fs');
@@ -21,7 +21,7 @@ var MIN_COST = 10;
 var MAX_COST = 12;
 var DEFAULT_COST = MAX_COST;
 var FILE_MODE = 0o600;
-var SIGNAL_EXIT_CODES = { SIGINT: 130, SIGTERM: 143 };
+var SIGNAL_EXIT_CODES = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
 var USAGE = 'Usage: npm run export:users -- <file> [--cost=' + MIN_COST + '..' + MAX_COST + ']';
 
 function checkCost(cost) {
