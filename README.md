@@ -589,11 +589,14 @@ first. The export:
   readable by its owner only, and moves it to `<file>` only once every user
   is written;
 - refuses a path that already exists, rather than overwriting it or taking
-  on its permissions;
+  on its permissions, and refuses an existing `<file>.partial`, or a link
+  there, too. If `<file>` appears while the export runs, it is left as it
+  was and the export fails;
 - never writes the records to the terminal, and removes the partial file if
-  the export fails or is interrupted with Ctrl-C (`SIGINT`) or `SIGTERM`. A
-  `SIGKILL`, or the machine stopping, can still leave `<file>.partial`
-  behind: delete it before you run the export again.
+  the export fails or is interrupted with Ctrl-C (`SIGINT`), `SIGTERM`, or
+  `SIGHUP` (the terminal closing). A `SIGKILL`, or the machine stopping, can
+  still leave `<file>.partial` behind: delete it before you run the export
+  again.
 
 Write it outside the repository and anything that syncs or backs up
 automatically, and send it only through the channel Udibo gives you for the
@@ -819,9 +822,13 @@ New at step 3:
   password and not against a different one.
 - No plain-text password reaches the file, the terminal or the error
   output.
-- The file is created with mode `0600`, an existing file is left as it was,
-  a failed export and one interrupted with Ctrl-C leave no file behind, and
-  a bcrypt cost outside 10 to 12 is refused.
+- The file is created with mode `0600`. An existing file, an existing
+  `.partial` file or a link there, and a file that appears while the export
+  runs are all left as they were, and an existing file is refused before the
+  users table is read.
+- A failed export, and one interrupted with `SIGINT`, `SIGTERM` or `SIGHUP`,
+  stops promptly and leaves no file behind, and a bcrypt cost outside 10 to
+  12 is refused.
 - The export needs an output path, and writes nothing to stdout without one.
 - Retiring drops the users table only with `--confirm`, and a second run
   fails because there is nothing left to drop.
