@@ -860,12 +860,19 @@ and leave its users table in place.
 With `AUTH_ISSUER` set, `npm run test:behavior` runs the behaviour tests against that provider instead. The
 tenant needs:
 
-- the app's registration, as in [Point it at a Udibo tenant](#point-it-at-a-udibo-tenant);
+- the app's registration, as in [Point it at a Udibo tenant](#point-it-at-a-udibo-tenant),
+  with one difference: its callback URL is an `http` loopback URL, such as
+  `http://127.0.0.1:3000/callback`. The tests serve the app over plain HTTP on
+  `127.0.0.1`, and the app marks its session cookie `Secure` whenever the
+  callback is `https`, so with an `https` callback no session survives and the
+  sign-in tests fail;
 - a machine client with the client-credentials grant and JWT access tokens
   for the app's audience;
 - a second machine client whose JWT access tokens are for another audience;
-- a synthetic user who signs in with a username and password and no second
-  factor. Use a tenant that holds synthetic users only.
+- a synthetic user who signs in with a username and password and has no
+  second factor. With a second factor the provider stops at its second-factor
+  page, and every test that signs in fails there. Use a tenant that holds
+  synthetic users only.
 
 | Environment variable | Repository secret for the live-tenant workflow |
 | --- | --- |
