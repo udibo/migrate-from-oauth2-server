@@ -896,7 +896,7 @@ and passes without running the tests.
 | `step-0-upstream` | 22 and 24 (CI), 26 (local) | 17 (CI), 18 (local) | — | 2026-11-03 |
 | `step-1-udibo-package` | 26 (local) | 18 (local) | 0.45.1 | 2026-11-05 |
 | `step-2-udibo-idp` | 22 and 24 (CI), 26 (local) | — | 0.46.0 | 2026-11-05 |
-| `step-3-user-import` (not yet tagged) | 26 (local) | 18 (local) | 0.46.0 | 2026-11-05 |
+| `step-3-user-import` | 22 and 24 (CI), 26 (local) | 17 (CI), 18 (local) | 0.46.0 | 2026-11-05 |
 
 ## The upstream example's README
 
