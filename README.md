@@ -8,12 +8,14 @@ then to Udibo's hosted identity service, one tagged step at a time. Each step
 is a commit range you can read on its own; compare two tags to see exactly what
 that step changes.
 
+Use the tags to inspect the code changes. Use this README on `main` for the corrected setup and cutover instructions.
+
 | Tag | What the app runs on |
 | --- | --- |
 | `step-0-upstream` | The upstream example, fixed only as far as it needs to run |
 | `step-1-udibo-package` | `@udibo/oauth2` as its own authorization and resource server |
-| `step-2-udibo-idp` | Sign-in through an identity provider: the package's local one in development and CI, Udibo's hosted identity service in production |
-| `step-3-user-import` | Users exported for Udibo's import, clients registered again at Udibo, and the local passwords retired |
+| `step-2-udibo-idp` | The app delegates sign-in to a configured issuer. Push CI uses a local provider. A separate workflow exercises a hosted Udibo development tenant. |
+| `step-3-user-import` | Export users from PostgreSQL for import. After verification and client cutover, retire the source users table. |
 
 ## Step 0: the upstream example
 
@@ -36,8 +38,7 @@ was needed, and each commit message lists its changes.
   through login, and redirect only to paths on this site after login. Token
   and code lifetimes can be shortened from the environment, which the tests
   use.
-- **Seed and tests:** synthetic data and behaviour tests for every flow, which
-  every later step keeps passing.
+- **Seed and tests:** synthetic users and behaviour tests for the upstream flows. Step 1 changes the assertions for the new protocol. Step 2 tests the app as a client and resource server.
 
 What step 0 deliberately keeps from the upstream example, because the
 migration changes it:
@@ -103,11 +104,7 @@ their password into apps other than the site that owns it. Step 1 offers:
 
 ### Introspection
 
-`POST /oauth/introspect` answers only a confidential client asking about a
-token issued to it. Any other caller, including a public client, which
-authenticates with its `client_id` alone, gets `{"active":false}`. The
-server's `canIntrospectToken` option sets that policy; without one, any client
-could read any token's subject, scope and expiry.
+The step-1 introspection policy returns token details to an authenticated confidential client asking about its own token. An authenticated caller outside that policy receives an inactive result. Invalid client authentication fails before this policy runs.
 
 ### Consent
 
@@ -164,9 +161,7 @@ database afterwards. Switch over with a short stop, not a rolling deploy:
    WHERE client_secret = '' OR client_id || client_secret ~ '[+%]|[^[:ascii:]]';
    ```
 
-   A client with an empty secret could not get tokens from step 0. The
-   migration keeps it unable to: it becomes a client with no secret and no
-   grants. Give it a secret, or its grants, if it should work.
+   A client migrated from an empty secret has no grants. To enable it, assign the intended grants and, for a confidential client, provision its credential in the format step 1 expects.
 
    Over HTTP Basic, step 1 form-decodes the client id and secret, as RFC 6749
    §2.3.1 specifies, and step 0 did not. A client whose id or secret contains
@@ -257,8 +252,7 @@ The code methods live on `PostgresAuthorizationCodeService`, which extends
 
 ### Protocol changes the behaviour tests record
 
-The step-0 behaviour tests still pass. Each one changed only where the
-protocol changed on purpose:
+Step 1 adapts the behaviour suite to the replacement server. The table lists the changed expectations.
 
 | Test | Change | Why |
 | --- | --- | --- |
@@ -354,6 +348,7 @@ and CI only.
 ```sh
 npm ci
 cp .env.example .env
+# Set SESSION_SECRET in .env to a fresh random value before starting the app.
 npx udibo-oauth2 idp dev --config idp.json   # in one terminal: http://127.0.0.1:9000
 npm start                                    # in another: http://127.0.0.1:3000
 ```
@@ -488,12 +483,7 @@ New at step 2:
 
 ## Step 3: import the users and move the clients
 
-Step 3 moves what the step-1 server still holds. Its users go to Udibo with
-their passwords, as bcrypt hashes. Its clients get new registrations at Udibo,
-because Udibo does not import existing client ids or secrets. The app's code
-does not change: step 2 already signs users in through Udibo. The step adds
-two commands, one that exports the users and one that drops their table once
-the import is verified.
+Step 3 adds commands to export the source users as bcrypt import records and to retire the PostgreSQL users table after cutover. The customer and Udibo coordinate the hosted import. Register each destination client separately. The app continues to use the issuer configured at step 2.
 
 The order matters, and each part below follows it:
 
@@ -502,9 +492,7 @@ The order matters, and each part below follows it:
 3. [Verify](#verify-the-import) that imported users sign in.
 4. [Move the clients](#move-the-clients) to their new registrations, one at a
    time.
-5. [Drop](#retire-the-local-passwords) the users table, and the copies of its
-   plain-text passwords in PostgreSQL's statistics, once nothing signs users
-   in from it.
+5. [Retire](#retire-the-local-passwords) the users table after verification, once all clients, including machine clients, have stopped requesting tokens from step 1.
 
 ### Before you export
 
@@ -530,21 +518,21 @@ The order matters, and each part below follows it:
   number (seven or more digits, with nothing but `+`, spaces, `-`, `.` and
   brackets around them), or is longer than 50 characters. Udibo's sign-in
   page would read such a username as an email address or a phone number, or
-  could not hold it. Find them before you export, and give those users a new
-  username:
+  could not hold it. Check the source for these cases and blank usernames. Reconcile affected accounts before export.
 
   ```sql
-  SELECT username FROM users
-  WHERE username LIKE '%@%'
-     OR (username ~ '^\+?[0-9[:space:]().-]+$'
-         AND length(regexp_replace(username, '[^0-9]', '', 'g')) >= 7)
-     OR length(username) > 50;
+  WITH source AS (
+    SELECT username, regexp_replace(username, '^\s+|\s+$', '', 'g') AS cleaned
+    FROM users
+  )
+  SELECT username FROM source
+  WHERE cleaned = '' OR cleaned LIKE '%@%'
+     OR (cleaned ~ '^\+?[0-9[:space:]().-]+$'
+         AND length(regexp_replace(cleaned, '[^0-9]', '', 'g')) >= 7)
+     OR length(cleaned) > 50;
   ```
 
-- **The table must stop changing.** This example has no sign-up and no
-  password change, so its users table changes only when you edit it. If your
-  app lets users sign up or change their password, stop that before the
-  export, or plan a second export for the users who changed.
+- **Freeze account changes** from export through cutover, or agree how to reconcile them with the operator. A later import can add new accounts. It skips an existing username, so re-exporting a changed password will not update that account.
 
 ### Export the users
 
@@ -575,9 +563,7 @@ for a large table, expect the export to take a while at the default. bcrypt
 reads only the first 72 bytes of a password; a longer password still
 verifies, on those 72 bytes.
 
-The export carries no `id`. Udibo gives each imported user an id of its own,
-which is the `sub` of their tokens. If your data refers to users by the old
-`id`, map it by username.
+The export omits the source user ID. Keep a separate source-ID mapping and reconcile each import outcome. Verify the destination subject before transferring app data. A matching username alone cannot establish that an existing destination account belongs to the same person.
 
 ### The file is a credential
 
@@ -592,11 +578,7 @@ first. The export:
   on its permissions, and refuses an existing `<file>.partial`, or a link
   there, too. If `<file>` appears while the export runs, it is left as it
   was and the export fails;
-- never writes the records to the terminal, and removes the partial file if
-  the export fails or is interrupted with Ctrl-C (`SIGINT`), `SIGTERM`, or
-  `SIGHUP` (the terminal closing). A `SIGKILL`, or the machine stopping, can
-  still leave `<file>.partial` behind: delete it before you run the export
-  again.
+- keeps export records out of terminal output. At the step-3 tag the exporter cleans up after Ctrl-C (`SIGINT`) and `SIGTERM`. Current `main` also handles `SIGHUP`. An unhandled interruption can leave a partial file. Remove it before retrying.
 
 Write it outside the repository and anything that syncs or backs up
 automatically, and send it only through the channel Udibo gives you for the
@@ -616,7 +598,7 @@ Importing the same file again imports no one: every user is skipped as a
 duplicate, and a user who has already signed in keeps their upgraded
 password.
 
-What a user experiences:
+For a newly imported username with a supported bcrypt hash, verify the following at the destination. The manual rehearsal below records the outcome for the seeded accounts.
 
 - They sign in at your tenant's sign-in page with the **same username and
   password** they used before. The page asks for an email or username; they
@@ -633,8 +615,7 @@ What a user experiences:
 
 ### Verify the import
 
-- The import report's imported count matches the number of lines in the
-  file (`wc -l users.ndjson`), and it lists no errors you have not explained.
+- Reconcile the number of input records with the imported, skipped and refused counts. Review each skip or refusal and verify the destination account before assigning any existing app data.
 - Imported users sign in with their existing passwords. Try it with a
   synthetic user in a test tenant before your production tenant.
 
@@ -642,13 +623,9 @@ Then delete the file.
 
 #### Verified against Udibo
 
-This run used a **local Udibo development server**, not Udibo's hosted
-service, on 2026-11-05. It ran Udibo's import tool directly instead of
-sending the file, so it shows what the import does, not the hand-off.
+On 2026-11-05 we ran the import tool directly on a local Udibo development server. The run below records what happened to two synthetic users. Hosted hand-off and first sign-in after a hosted import need a separate rehearsal.
 
-- **Versions:** Udibo at commit `352558e`, whose server runs `@udibo/oauth2`
-  0.45.1; this app at step 3 with `@udibo/oauth2` 0.46.0; Node.js 26.12.1;
-  PostgreSQL 18.1.
+- **Versions:** the app used `@udibo/oauth2` 0.46.0, the development server used 0.45.1, with Node.js 26.12.1 and PostgreSQL 18.1.
 - **Tenant:** a new tenant with this app registered as a confidential client
   with the authorization code grant, JWT access tokens for the audience
   `http://127.0.0.1:3000` and the callback `http://127.0.0.1:3000/callback`,
@@ -681,9 +658,7 @@ sending the file, so it shows what the import does, not the hand-off.
 
 ### Move the clients
 
-Udibo does not import client ids or secrets, so every client of the step-1
-server gets a new registration, with a new id and secret. Move them in this
-order:
+Register each step-1 client at Udibo and configure its new ID. Provision a new secret for each confidential client. Public clients use PKCE without a secret. The following is a deployment procedure to rehearse.
 
 1. **Register each client at Udibo.** Give each the grants it uses at step 1:
    the authorization code grant for one that signs users in, with its
@@ -692,9 +667,9 @@ order:
    [Point it at a Udibo tenant](#point-it-at-a-udibo-tenant).
 2. **Have your APIs accept tokens from both servers** for the transition (see
    below).
-3. **Move the clients one at a time.** Give a client its new issuer, id and
-   secret, deploy it, and check it before moving the next. Its users sign in
-   again, at Udibo; their sessions at the step-1 server do not carry over.
+3. **Move the clients one at a time.** Deploy the new issuer, client ID and,
+   for a confidential client, its new secret. Check the client before moving
+   the next. Its users sign in again at Udibo.
    An installed client, such as a mobile or desktop app, has moved only when
    its users have updated: older copies keep using the step-1 server.
 4. **Turn the step-1 server off** once the last client has moved and the
@@ -718,61 +693,21 @@ window short.
 
 #### Accept tokens from both servers
 
-The two servers' access tokens are checked differently. The step-1 server
-issues opaque tokens, checked against its own `oauth_tokens` table. Udibo
-issues JWTs, checked against its published keys. The resource server takes
-any object with a `getToken(accessToken)` method that returns the token, or
-`undefined` for one it does not accept, so you can chain two readers with no
-change to the package:
+The tagged app accepts tokens from one issuer. To stage a transition, retain the configured `JwksTokenReader` for Udibo JWTs and the step-1 `PostgresTokenService` for opaque tokens. Give the old reader an explicit list of the clients allowed to call this API because its tokens carry no audience.
 
-```js
-var model = require('./model'); // model.js from the step-1-udibo-package tag
-
-var udiboTokens = new JwksTokenReader({ issuer: issuer, audience: audience, getClient: getClient, getUser: getUser });
-var stepOneTokens = new model.PostgresTokenService(); // reads the step-1 database
-var stepOneClients = ['example-client', 'example-machine']; // the step-1 clients this API serves
-
-function forThisApi(token) {
-  return token && stepOneClients.includes(token.client.id) ? token : undefined;
-}
-
-var tokenReader = {
-  getToken: function(accessToken) {
-    return udiboTokens.getToken(accessToken).then(function(token) {
-      return token || stepOneTokens.getToken(accessToken).then(forThisApi);
-    });
-  }
-};
-```
-
-`issuer`, `audience`, `getClient` and `getUser` are what `index.js` already
-passes its `JwksTokenReader`. Return `tokenReader` as the `tokenService` from
-`ExpressResourceServer`'s `resolve`, where `index.js` returns its
-`JwksTokenReader` today.
-
-- **Udibo's reader goes first.** It checks a JWT locally, and it returns
-  `undefined` for an opaque step-1 token without a network call, so only
-  tokens Udibo did not issue reach the database.
-- **Step-1 tokens name no audience.** Every step-1 token is good at every
-  API that chains its reader, whichever client it was issued to. Udibo's
-  reader checks the audience; for the step-1 branch, `forThisApi` checks the
-  token's client against a list of the clients this API serves. Leave it
-  out only if every step-1 client may call every one of your APIs.
+If the first reader rejects a token or cannot load its issuer’s keys, still try the second reader. Grant access only when a reader validates the token for this API. Record operational failures without logging tokens. Rehearse both issuers and a key-service outage before moving a client. The example CI does not exercise this two-server deployment. [Package switch-over guide](https://github.com/udibo/oauth2/blob/main/docs/guides/migrate-from-another-provider.md)
 - **The second reader needs the step-1 database,** the same one the step-1
   server writes. Step 1's introspection endpoint is no substitute: it answers
   a client only about the client's own tokens, so an API cannot ask it about
   tokens issued to other clients without changing that policy.
-- **The same person has two ids during the transition.** A step-1 token
-  names the user by the old `users.id`; a Udibo token names them by their new
-  `sub`. Map them by username wherever your API stores data per user.
+- **The same person has two IDs.** Use the verified mapping between the old `users.id` and the destination `sub` when reading existing app data.
 - **Scopes differ.** Step 1 gives a user's token that asks for no scope the
   `account` scope; Udibo grants the scopes you configure. An API that checks scopes
   must accept each server's for the transition.
 
 ### Retire the local passwords
 
-Once the import is verified and nothing signs users in from the users table
-any more, drop it:
+After verifying the import, stop issuing tokens at step 1 and move every client that still depends on the users table. Then retire it:
 
 ```sh
 npm run db:retire-users -- --confirm
@@ -795,14 +730,11 @@ Why this order:
 
 - **Not before the import is verified.** The table is the only source of
   the export. If the import has to be redone, you export again.
-- **Not while the step-1 server signs users in.** It reads this table. Drop
-  it when the last client that signs users in has moved, even if the step-1
-  server keeps running a little longer for its outstanding tokens.
+- **Wait for machine clients too.** The step-1 client-credentials grant looks up the client’s user through the users table, even when the client has no associated user. Move those clients before retirement. The step-1 reader can still validate outstanding access tokens from the OAuth tokens table.
 - **Then promptly.** Every day the table stays, it holds every password in
   plain text.
 
-The command removes the passwords from the live table and statistics files.
-Plain text can still survive outside them:
+With the required database privileges the command drops the table, rewrites the statistics relation and checkpoints. Check the command’s warnings and complete any outstanding database maintenance. Plain text can still survive elsewhere.
 
 - **Backups, base backups, WAL archives and dumps** taken before the
   command ran hold every password in plain text. Destroy them as they leave
@@ -815,8 +747,7 @@ Plain text can still survive outside them:
 
 ### What the tests cover
 
-The behaviour tests do not change at step 3: the app's protocol is the same.
-New at step 3:
+Step 3 keeps the app protocol and adjusts the test form submission for the development server. The list below describes current `main`. After the tag, tests added coverage for more file guards and the exporter gained `SIGHUP` cleanup.
 
 - Every seeded user is exported, and each hash verifies against that user's
   password and not against a different one.
@@ -891,12 +822,14 @@ and passes without running the tests.
 
 ## Tested with
 
-| Step | Node.js | PostgreSQL | `@udibo/oauth2` | Last run |
+| Step | Node.js | PostgreSQL | `@udibo/oauth2` | Recorded step run |
 | --- | --- | --- | --- | --- |
 | `step-0-upstream` | 22 and 24 (CI), 26 (local) | 17 (CI), 18 (local) | — | 2026-11-03 |
 | `step-1-udibo-package` | 26 (local) | 18 (local) | 0.45.1 | 2026-11-05 |
 | `step-2-udibo-idp` | 22 and 24 (CI), 26 (local) | — | 0.46.0 | 2026-11-05 |
 | `step-3-user-import` | 22 and 24 (CI), 26 (local) | 17 (CI), 18 (local) | 0.46.0 | 2026-11-05 |
+
+[Main CI](https://github.com/udibo/migrate-from-oauth2-server/actions/runs/46569142497) at `f20feff` exported both seed users and retired the disposable PostgreSQL users table on Node 22 and 24. The [November 30 hosted-tenant run](https://github.com/udibo/migrate-from-oauth2-server/actions/runs/46491613679) exercised the configured development tenant (20 passed, 1 skipped). The November 5 import and password upgrade above were verified by hand on a local development server.
 
 ## The upstream example's README
 
