@@ -16,6 +16,7 @@ Use the tags to inspect the code changes. Use this README on `main` for the corr
 | `step-1-udibo-package` | `@udibo/oauth2` as its own authorization and resource server |
 | `step-2-udibo-idp` | The app delegates sign-in to a configured issuer. Push CI uses a local provider. A separate workflow exercises a hosted Udibo development tenant. |
 | `step-3-user-import` | Export users from PostgreSQL for import. After verification and client cutover, retire the source users table. |
+| `step-4-password-migration` | Optional, instead of step 3's import: users imported without a hash, each password checked once at sign-in against an endpoint in front of the users table |
 
 ## Step 0: the upstream example
 
@@ -768,14 +769,200 @@ Step 3 keeps the app protocol and adjusts the test form submission for the devel
   skipped for a role that is neither a superuser nor a member of
   `pg_read_server_files`.
 
+## Step 4 (optional): keep the passwords, checked against this server at sign-in
+
+Step 3 carries every password across as a bcrypt hash, and for this app that
+is the better path: no network call at sign-in, and nothing to keep running.
+Step 4 shows the other path, for a previous system whose hashes Udibo cannot
+read, or that exports none. Each user is imported with a `remotePassword`
+that names their users row instead of a hash, and the Udibo tenant registers
+a **migration source**: an HTTPS endpoint this repository runs in front of the
+users table. Such an account is **pending**: it has no password Udibo can
+check by itself. The first time its owner signs in at Udibo, Udibo sends the
+password they typed to the endpoint once. When the endpoint confirms it,
+Udibo stores the password in its own format and signs the person in, and
+that person's later sign-ins never reach the endpoint. The app does not
+change.
+
+Udibo's
+[password migration guide](https://www.udibo.com/docs/identity/password-migration)
+is the reference for all of it, and its reference endpoint is the core of
+`password-check.js`. Step 4 takes the place of step 3's import: decide before
+you import, because a later import skips an account that already exists.
+
+### What it costs
+
+- **Udibo sends each pending user's plaintext password to your endpoint**,
+  once for each sign-in attempt that reaches a check. The endpoint must treat
+  it as a password: `password-check.js` never logs a request body.
+- **The users table and the endpoint stay up until the end date you set.**
+  Retiring the users table waits until then
+  ([After the end date](#after-the-end-date)).
+- **Failed password sign-ins on the Udibo tenant get slower**, for every
+  account, while the source is on.
+- **Pending users share one pause.** After five checks in a row that get no
+  usable answer, Udibo sends none for 60 seconds, for every pending user on
+  the tenant, then tries one.
+
+### Export the users with `remotePassword`
+
+```sh
+npm run export:users -- --remote-password /secure/path/users.ndjson
+```
+
+Each record names the user's row instead of carrying a hash:
+
+```json
+{"username":"alice","remotePassword":{"subject":"2f0e5a8c-6a8e-4c5e-9a4e-5a6f1c2b3d01","login":"alice"}}
+```
+
+| Field | What it holds |
+| --- | --- |
+| `username` | The `username` column, as at step 3. |
+| `remotePassword.subject` | The users row's `id`. The endpoint checks the password of the row with this id, and Udibo accepts its answer only for this subject. |
+| `remotePassword.login` | The `username` column again. Udibo sends it with each check as a hint; the endpoint does not use it, since a username can move between rows. |
+
+The file holds no password and no hash, but it maps every account to its
+row: keep the step-3 handling ([The file is a credential](#the-file-is-a-credential)),
+which the command applies the same way. `--cost` does not apply, and the
+command refuses it beside `--remote-password`. [Before you export](#before-you-export)
+applies unchanged.
+
+### Run the password check
+
+```sh
+npm run password-check
+```
+
+| Environment variable | What it holds |
+| --- | --- |
+| `DATABASE_URL` | The step-1 database, which still holds the users table. A role that can only `SELECT` from `users` is enough. |
+| `PASSWORD_MIGRATION_SECRET` | The `pmsec_` signing secret Udibo shows once when you connect the source (below). |
+| `PASSWORD_CHECK_TLS_CERT`, `PASSWORD_CHECK_TLS_KEY` | PEM files for HTTPS. Without them it serves plain HTTP, for a proxy in front of it that terminates TLS. |
+| `PASSWORD_CHECK_HOST`, `PASSWORD_CHECK_PORT` | Where it listens: `127.0.0.1` and `3001` by default. |
+
+It answers `POST /password-check` and nothing else:
+
+- **It verifies Udibo's signature first**, and answers `401` without reading
+  the password when the signature, the timestamp (more than five minutes
+  from its clock) or the request id does not hold. A request signed with the
+  old and the new secret while a rotation overlaps is accepted.
+- **It answers the test call** with the request's id.
+- **It checks the row named by `subject`**, comparing the password in
+  constant time, and answers `match` with that subject, or `no_match`. An
+  unknown subject is `no_match`.
+- **It limits failures per subject**: after 10 failed checks in 15 minutes it
+  answers `no_match` for that subject, even for the right password, until
+  the 15 minutes pass. At Udibo's default lockout of 10 attempts, the checks
+  Udibo sends stay within it; the limit is for someone who obtained the
+  signing secret and sends requests straight to the endpoint. It counts in the process's memory,
+  so with more than one instance behind a load balancer each counts on its
+  own.
+
+Udibo calls the endpoint over HTTPS at a public address, and refuses an
+answer with a compressed body: turn off gzip and Brotli for this route at any
+proxy in front of it, and keep request bodies out of the proxy's logs.
+
+### Register the source in Udibo
+
+In the Udibo tenant's dashboard, open **Sign-in** → **Migration**, which
+needs the **Manage password migration** permission (the Owner access level
+holds it by default):
+
+1. **Check against your own endpoint.** Enter the endpoint's URL, such as
+   `https://legacy.example.com/password-check`.
+2. **Pick the end date**, at most a year away. Checks stop at 00:00 UTC on
+   that day.
+3. **Leave "Start checking passwords now" off** and connect, confirming with
+   your own Udibo password or an authenticator code.
+4. **Save the signing secret** the page shows once, as
+   `PASSWORD_MIGRATION_SECRET`, and start the endpoint.
+5. **Send a test call** under **Test call**. It carries no password; a
+   `401` (shown as "a status other than 200") means the endpoint holds the
+   wrong secret or its clock is off.
+6. **Turn it on** under **Status**, confirming again.
+
+Udibo sends checks only while the tenant's **Security** → **Attack
+protection** → **Mode** is **Enforce**, the default.
+
+### Import one user first, then the rest
+
+Udibo runs the import on a hosted tenant: you send the file and ask
+([Udibo runs the import for you](https://www.udibo.com/docs/identity/user-import#udibo-runs-the-import-for-you)).
+A wrong `subject` looks like a wrong password every time, and a mapping
+cannot be corrected after the import, so send a file with one test user's
+line first:
+
+```sh
+(umask 077 && grep -F '"username":"alice"' /secure/path/users.ndjson > /secure/path/users-test.ndjson)
+```
+
+Sign in to the app as that user with their step-1 password. The tenant's
+[audit log](https://www.udibo.com/docs/identity/audit-log) records
+`auth.password.upgraded` with `verifierId` `remote:endpoint` when it works.
+When it is refused although the password is right, the latest
+`auth.sign_in.failed` event's `reason` says why: `migration_unavailable`
+when the endpoint was reached and gave no usable answer, `wrong_password`
+when it answered `no_match`, `not_checked` when Udibo paused checks, and
+`no_password` when the source is off, past its end date, or protection is
+not on Enforce. Then send the full file; it skips the test user.
+
+**Status** on the Migration page then shows **Pending users** and
+**Migrated users**.
+
+### What the user sees
+
+- **The same sign-in page as at step 2**, with their username and step-1
+  password. The first sign-in waits for the endpoint's answer, which Udibo
+  gives up on after 2 seconds; later ones do not involve it.
+- **Every refusal is the normal sign-in error**: a wrong password, the
+  endpoint down, the source off. The person cannot tell them apart.
+- **The users table has no email addresses**, so a pending user cannot use
+  "Forgot password?" or an emailed code, as at step 3. An administrator adds
+  an address or sets a temporary password from the user's page.
+
+### After the end date
+
+Udibo sends no more checks, whatever the switch says. A user who never
+signed in is left with no password at Udibo, and an administrator sets one
+for them, since the import carried no email. Tell them before the date.
+
+Then delete the source under **Danger zone**, stop the endpoint, and retire
+the users table with `npm run db:retire-users -- --confirm`, as
+[Retire the local passwords](#retire-the-local-passwords) describes. Until
+then the table holds every password in plain text, as at step 3, so set an
+end date no later than you need.
+
+### What was tested
+
+- **The endpoint and the export:** `npm test` covers the signature,
+  timestamp and id checks, the test call, `match` and `no_match`, a subject
+  sent with another user's login and password, the failure limit, and the
+  `remotePassword` records, with nothing logged.
+- **Against Udibo:** on 2026-12-02 we ran it against a local Udibo built
+  from the [udibo/udibo](https://github.com/udibo/udibo) commit `bb080b0`,
+  with Node.js 26.14.0 and PostgreSQL 18.6. A migration source pointed at
+  `npm run password-check`, served over HTTPS with a test certificate,
+  through Udibo's own outbound client and signer. The import of
+  `npm run export:users -- --remote-password` reported 2 imported, 0
+  skipped, 0 errors, and both users were pending. `alice` signing in with
+  `bob-password` was refused and stayed pending; `alice` with
+  `alice-password` signed in, and the audit log recorded
+  `auth.password.upgraded` with `verifierId` `remote:endpoint`. Her pending
+  state was replaced by a Udibo password hash, and with the endpoint stopped
+  she signed in again.
+- **Not run here:** a hosted tenant, the dashboard's forms, and the import
+  Udibo runs for you. The live-tenant workflow signs in as a user created in
+  Udibo, so it never reaches a check.
+
 ## Test
 
 ```sh
 npm test
 ```
 
-The behaviour tests start the local identity provider themselves. The export
-and retire tests need `DATABASE_URL` to name a database that
+The behaviour tests start the local identity provider themselves. The export,
+password-check and retire tests need `DATABASE_URL` to name a database that
 `npm run db:setup` has built; it drops and recreates the example's tables
 there, so use a database of its own. The retire tests work in scratch schemas
 and leave its users table in place.
@@ -828,6 +1015,7 @@ and passes without running the tests.
 | `step-1-udibo-package` | 26 (local) | 18 (local) | 0.45.1 | 2026-11-05 |
 | `step-2-udibo-idp` | 22 and 24 (CI), 26 (local) | — | 0.46.0 | 2026-11-05 |
 | `step-3-user-import` | 22 and 24 (CI), 26 (local) | 17 (CI), 18 (local) | 0.46.0 | 2026-11-05 |
+| `step-4-password-migration` | 22 and 24 (CI), 26 (local) | 17 (CI), 18 (local) | 0.46.0 | 2026-12-02 |
 
 [Main CI](https://github.com/udibo/migrate-from-oauth2-server/actions/runs/46569142497) at `f20feff` exported both seed users and retired the disposable PostgreSQL users table on Node 22 and 24. The [November 30 hosted-tenant run](https://github.com/udibo/migrate-from-oauth2-server/actions/runs/46491613679) exercised the configured development tenant (20 passed, 1 skipped). The November 5 import and password upgrade above were verified by hand on a local development server.
 

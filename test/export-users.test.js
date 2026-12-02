@@ -246,3 +246,32 @@ test('needs an output file and never falls back to stdout', function() {
     }
   });
 });
+
+test('with --remote-password, names each users row by its id and writes no password or hash', async function() {
+  var file = path.join(directory, 'remote-password.ndjson');
+  var run = childProcess.spawnSync(process.execPath, [SCRIPT, file, '--remote-password'], { env: process.env, encoding: 'utf8' });
+
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, '');
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  var stored = await client.query('SELECT id::text AS id, username FROM users ORDER BY username');
+  assert.deepEqual(readRecords(file), stored.rows.map(function(row) {
+    return { username: row.username, remotePassword: { subject: row.id, login: row.username } };
+  }));
+
+  var contents = fs.readFileSync(file, 'utf8');
+  assert.equal(contents.includes('legacyCredential'), false);
+  seededUsers().forEach(function(user) {
+    assert.equal(contents.includes(user.password), false, user.username + "'s password is in the file");
+    assert.equal(run.stderr.includes(user.password), false, user.username + "'s password is on stderr");
+  });
+});
+
+test('refuses --remote-password together with a bcrypt cost', function() {
+  var file = path.join(directory, 'remote-password-cost.ndjson');
+  var run = childProcess.spawnSync(process.execPath, [SCRIPT, file, '--remote-password', '--cost=10'], { env: process.env, encoding: 'utf8' });
+
+  assert.equal(run.status, 2);
+  assert.match(run.stderr, /--remote-password/);
+  assert.equal(fs.existsSync(file), false);
+});
