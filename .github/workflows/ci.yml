@@ -49,10 +49,18 @@ jobs:
       # The tests start the local identity provider from idp.json on a free
       # port and stop it when they finish.
       - run: npm test
-      - name: Export the seed users and retire the local users table
+      - name: Export the seed users both ways and retire the local users table
         run: |
           export_file="$RUNNER_TEMP/users.ndjson"
-          trap 'rm -f -- "$export_file"' EXIT
+          remote_file="$RUNNER_TEMP/users-remote.ndjson"
+          trap 'rm -f -- "$export_file" "$remote_file"' EXIT
+          npm run export:users -- --remote-password "$remote_file"
+          jq -es '
+            (map(.username) | sort == ["alice", "bob"]) and
+            all(.[]; keys == ["remotePassword", "username"] and
+              .remotePassword.login == .username and
+              (.remotePassword.subject | test("^[0-9a-f-]{36}$")))
+          ' "$remote_file" > /dev/null
           npm run export:users -- "$export_file"
           jq -es '
             (map(.username) | sort == ["alice", "bob"]) and

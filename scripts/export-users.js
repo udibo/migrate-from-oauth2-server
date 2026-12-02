@@ -6,6 +6,12 @@
  * treat it as a credential, and delete it once the import is verified.
  *
  *   npm run export:users -- <file> [--cost=10|11|12]
+ *   npm run export:users -- <file> --remote-password
+ *
+ * With `--remote-password` (step 4) each record carries
+ * `{ "username", "remotePassword": { "subject", "login" } }` instead, naming
+ * the users row by its `id`, and no hash: Udibo checks the password against
+ * `npm run password-check` at the user's first sign-in.
  *
  * The records go to <file>.partial, created with mode 0600, which becomes
  * <file> only once every user is written; the command refuses a path that
@@ -22,7 +28,7 @@ var MAX_COST = 12;
 var DEFAULT_COST = MAX_COST;
 var FILE_MODE = 0o600;
 var SIGNAL_EXIT_CODES = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
-var USAGE = 'Usage: npm run export:users -- <file> [--cost=' + MIN_COST + '..' + MAX_COST + ']';
+var USAGE = 'Usage: npm run export:users -- <file> [--cost=' + MIN_COST + '..' + MAX_COST + ' | --remote-password]';
 
 function checkCost(cost) {
   if (!Number.isInteger(cost) || cost < MIN_COST || cost > MAX_COST) {
@@ -39,26 +45,38 @@ function refuseExisting(file) {
   }
 }
 
+async function hashedRecord(row, cost) {
+  return { username: row.username, legacyCredential: await bcrypt.hash(row.password, cost) };
+}
+
+async function remotePasswordRecord(row) {
+  return { username: row.username, remotePassword: { subject: row.id, login: row.username } };
+}
+
 /**
  * Exports every row of `users` through `client` to a new file at `file`,
  * writing `<file>.partial` and moving it into place once complete. Resolves
  * with the number of users written. Rejects, leaving neither file, when the
- * export fails or `options.signal` aborts.
+ * export fails or `options.signal` aborts. `options.remotePassword` writes
+ * step 4's `remotePassword` records instead of bcrypt hashes.
  */
 async function exportUsers(client, file, options) {
-  var cost = checkCost(options && options.cost !== undefined ? options.cost : DEFAULT_COST);
+  var remotePassword = Boolean(options && options.remotePassword);
+  var cost = remotePassword ? undefined : checkCost(options && options.cost !== undefined ? options.cost : DEFAULT_COST);
   var signal = options && options.signal;
   var partial = file + '.partial';
 
   refuseExisting(file);
-  var result = await client.query('SELECT username, password FROM users ORDER BY username, id');
+  var result = await client.query(remotePassword
+    ? 'SELECT id::text AS id, username FROM users ORDER BY username, id'
+    : 'SELECT username, password FROM users ORDER BY username, id');
   var fd = fs.openSync(partial, 'wx', FILE_MODE);
 
   try {
     fs.fchmodSync(fd, FILE_MODE);
     for (var row of result.rows) {
       signal?.throwIfAborted();
-      var record = { username: row.username, legacyCredential: await bcrypt.hash(row.password, cost) };
+      var record = remotePassword ? await remotePasswordRecord(row) : await hashedRecord(row, cost);
       fs.writeSync(fd, JSON.stringify(record) + '\n');
     }
     signal?.throwIfAborted();
@@ -79,11 +97,14 @@ async function exportUsers(client, file, options) {
 function parseArguments(args) {
   var file;
   var cost;
+  var remotePassword = false;
 
   args.forEach(function(arg) {
     var match = /^--cost=(.*)$/.exec(arg);
     if (match) {
       cost = Number(match[1]);
+    } else if (arg === '--remote-password') {
+      remotePassword = true;
     } else if (arg.startsWith('-') || file !== undefined) {
       throw new TypeError(USAGE);
     } else {
@@ -91,8 +112,11 @@ function parseArguments(args) {
     }
   });
 
-  if (!file) {
+  if (!file || (remotePassword && cost !== undefined)) {
     throw new TypeError(USAGE);
+  }
+  if (remotePassword) {
+    return { file: file, remotePassword: true };
   }
   return { file: file, cost: cost === undefined ? DEFAULT_COST : checkCost(cost) };
 }
@@ -126,9 +150,14 @@ async function main(args) {
   var client = new pg.Client({ connectionString: process.env.DATABASE_URL });
   try {
     await client.connect();
-    var count = await exportUsers(client, options.file, { cost: options.cost, signal: controller.signal });
-    console.error('Exported ' + count + ' users to ' + options.file + ' (bcrypt cost ' + options.cost + ', mode 0600).');
-    console.error('The file holds a hash of every password. Delete it once the import is verified.');
+    var count = await exportUsers(client, options.file, { cost: options.cost, remotePassword: options.remotePassword, signal: controller.signal });
+    if (options.remotePassword) {
+      console.error('Exported ' + count + ' users to ' + options.file + ' (each with a remotePassword, mode 0600).');
+      console.error('The file holds no password or hash. Delete it once the import is verified.');
+    } else {
+      console.error('Exported ' + count + ' users to ' + options.file + ' (bcrypt cost ' + options.cost + ', mode 0600).');
+      console.error('The file holds a hash of every password. Delete it once the import is verified.');
+    }
     return 0;
   } catch (error) {
     if (controller.signal.aborted) {

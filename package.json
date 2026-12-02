@@ -12,7 +12,8 @@
     "test": "node --test --test-concurrency=1 \"test/*.test.js\"",
     "export:users": "node scripts/export-users.js",
     "db:retire-users": "node scripts/retire-users.js",
-    "test:behavior": "node --test --test-concurrency=1 test/behavior.test.js"
+    "test:behavior": "node --test --test-concurrency=1 test/behavior.test.js",
+    "password-check": "node --env-file-if-exists=.env password-check.js"
   },
   "engines": {
     "node": ">=22.12"
