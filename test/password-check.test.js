@@ -222,3 +222,59 @@ test('start listens on the port it is given and stops with close', async functio
     await running.close();
   }
 });
+
+test('survives a request target the URL parser refuses, and keeps answering', async () => {
+  const net = require('node:net');
+  const { port } = server.address();
+  const answer = await new Promise((resolve, reject) => {
+    const socket = net.connect(port, '127.0.0.1', () => {
+      socket.end('POST //[ HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+    });
+    let text = '';
+    socket.on('data', (chunk) => {
+      text += chunk;
+    });
+    socket.on('end', () => resolve(text));
+    socket.on('error', reject);
+  });
+  assert.match(answer, /^HTTP\/1\.1 404 /);
+
+  const message = { type: 'ping', id: crypto.randomUUID() };
+  const response = await post(message);
+  assert.deepEqual(await response.json(), { id: message.id });
+});
+
+test('answers no_match to a check for someone who was not imported, which names no subject', async () => {
+  const message = { type: 'password.verify', id: crypto.randomUUID(), password: alice.password, identifier: alice.username };
+  const response = await post(message);
+
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { id: message.id, result: 'no_match' });
+});
+
+test('counts failures only for a subject that names a user', async () => {
+  const counted = [];
+  const limit = passwordCheck.createFailureLimit();
+  const check = passwordCheck.createPasswordCheck(pool, {
+    isLocked: limit.isLocked,
+    clear: limit.clear,
+    fail: (subject) => {
+      counted.push(subject);
+      limit.fail(subject);
+    },
+  });
+
+  assert.equal(await check(crypto.randomUUID(), 'wrong'), false);
+  assert.equal(await check(bob.id, 'wrong'), false);
+  assert.deepEqual(counted, [bob.id]);
+});
+
+test('refuses the upper-case spelling of a locked subject too', async function() {
+  var check = passwordCheck.createPasswordCheck(pool, passwordCheck.createFailureLimit());
+  for (var attempt = 0; attempt < 10; attempt++) {
+    assert.equal(await check(bob.id, 'wrong'), false);
+  }
+
+  assert.equal(await check(bob.id, bob.password), false);
+  assert.equal(await check(bob.id.toUpperCase(), bob.password), false, 'another spelling got past the lock');
+});

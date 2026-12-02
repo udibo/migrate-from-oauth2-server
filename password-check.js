@@ -25,7 +25,7 @@ var TIMESTAMP_TOLERANCE_SECONDS = 5 * 60;
 var MAX_BODY_BYTES = 64 * 1024;
 var MAX_FAILURES = 10;
 var FAILURE_WINDOW_MS = 15 * 60 * 1000;
-var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 function base64urlToBytes(value) {
   return Buffer.from(value, 'base64url');
@@ -93,8 +93,11 @@ async function handleMigrationRequest(request, secret, checkPassword, now) {
   if (message.type === 'ping') {
     return Response.json({ id: message.id });
   }
-  if (message.type !== 'password.verify' || typeof message.subject !== 'string' || typeof message.password !== 'string') {
+  if (message.type !== 'password.verify' || typeof message.password !== 'string') {
     return new Response(null, { status: 400 });
+  }
+  if (typeof message.subject !== 'string') {
+    return Response.json({ id: message.id, result: 'no_match' });
   }
 
   var matched = await checkPassword(message.subject, message.password);
@@ -148,8 +151,9 @@ function createFailureLimit(options) {
 
 /**
  * Returns the `checkPassword(subject, password)` the handler calls: it reads
- * the users row whose `id` is `subject` through `db` and compares the
- * password, refusing a subject that `limit` has locked.
+ * the users row whose `id` is `subject` (in the lowercase form the export
+ * writes) through `db` and compares the password, refusing a subject that
+ * `limit` has locked. Only failures for a subject that names a row count.
  */
 function createPasswordCheck(db, limit) {
   var unknownPassword = digest(crypto.randomBytes(32).toString('hex'));
@@ -163,7 +167,7 @@ function createPasswordCheck(db, limit) {
     var matched = crypto.timingSafeEqual(stored, digest(password)) && result.rows.length === 1;
     if (matched) {
       limit.clear(subject);
-    } else {
+    } else if (result.rows.length === 1) {
       limit.fail(subject);
     }
     return matched;
@@ -198,8 +202,7 @@ function readBody(req) {
  */
 function createListener(secret, checkPassword) {
   return async function(req, res) {
-    var pathname = new URL(req.url, 'http://local.invalid').pathname;
-    if (pathname !== PATH) {
+    if (req.url.split('?')[0] !== PATH) {
       res.writeHead(404).end();
       return;
     }

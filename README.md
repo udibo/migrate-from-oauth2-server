@@ -848,12 +848,18 @@ It answers `POST /password-check` and nothing else:
   from its clock) or the request id does not hold. A request signed with the
   old and the new secret while a rotation overlaps is accepted.
 - **It answers the test call** with the request's id.
+- **It answers `no_match` to a check that names no subject.** Udibo sends
+  those only when the tenant also checks people it did not import (the
+  guide's _Check people you didn't import_), which needs an endpoint that
+  can create a profile. Leave that off with this endpoint: every such
+  sign-in is refused.
 - **It checks the row named by `subject`**, comparing the password in
   constant time, and answers `match` with that subject, or `no_match`. An
   unknown subject is `no_match`.
 - **It limits failures per subject**: after 10 failed checks in 15 minutes it
   answers `no_match` for that subject, even for the right password, until
-  the 15 minutes pass. At Udibo's default lockout of 10 attempts, the checks
+  the 15 minutes pass. Only failures for a subject that names a user count,
+  so the counts stay as few as your users. At Udibo's default lockout of 10 attempts, the checks
   Udibo sends stay within it; the limit is for someone who obtained the
   signing secret and sends requests straight to the endpoint. It counts in the process's memory,
   so with more than one instance behind a load balancer each counts on its
