@@ -4,7 +4,7 @@ This repository takes the PostgreSQL example of
 [`express-oauth-server`](https://github.com/oauthjs/express-oauth-server),
 which runs [`oauth2-server`](https://github.com/oauthjs/node-oauth2-server)
 3.x, and moves it to [`@udibo/oauth2`](https://github.com/udibo/oauth2) and
-then to Udibo's hosted identity service, one tagged step at a time. Each step
+then to [Udibo's hosted identity service](https://www.udibo.com/), one tagged step at a time. Each step
 is a commit range you can read on its own; compare two tags to see exactly what
 that step changes.
 
