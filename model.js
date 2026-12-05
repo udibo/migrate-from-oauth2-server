@@ -136,15 +136,29 @@ class PostgresUserService {
 
 var TOKEN_COLUMNS = 'id, access_token_expires_on, client_id, refresh_token_expires_on, user_id, scope, family_id, family_created_at, rotated_at, authentication_context';
 
-class PostgresTokenService extends authorization.AbstractTokenService {
-  constructor(options) {
-    super(options);
-    this.pool = (options && options.pool) || pg;
-    this.defaultScope = options && options.defaultScope;
-  }
+/**
+ * Which scope a token gets and when it expires. A request without a scope
+ * gets the default scope, as the old model's validateScope gave it.
+ */
+function tokenPolicy(options) {
+  var defaultScope = options && options.defaultScope;
+  return Object.assign(authorization.defaultTokenPolicy(options), {
+    acceptedScope: function(client, user, scope) {
+      if (!scope && user && defaultScope) {
+        return Promise.resolve({ kind: 'grant', scope: toScope(defaultScope) });
+      }
+      return Promise.resolve({ kind: 'accept' });
+    }
+  });
+}
 
-  acceptedScope(client, user, scope) {
-    return Promise.resolve(scope || (user ? toScope(this.defaultScope) : scope));
+function tokenGenerator() {
+  return authorization.opaqueTokenGenerator();
+}
+
+class PostgresTokenStore {
+  constructor(options) {
+    this.pool = (options && options.pool) || pg;
   }
 
   getToken(accessToken) {
@@ -169,24 +183,27 @@ class PostgresTokenService extends authorization.AbstractTokenService {
   }
 
   save(token) {
+    if (typeof token.refreshToken === 'string') {
+      return Promise.reject(new TypeError('save takes no refresh token; use saveRefreshToken'));
+    }
     return insertToken(this.pool, token).then(function() {
       return token;
     });
   }
 
-  revoke(token, hint) {
-    var pool = this.pool;
-
-    if (typeof token !== 'string') {
-      return token.refreshToken
-        ? revokeBy(pool, 'refresh_token', token.refreshToken)
-        : revokeBy(pool, 'access_token', token.accessToken);
-    }
-
-    var columns = hint === 'refresh_token' ? ['refresh_token', 'access_token'] : ['access_token', 'refresh_token'];
-    return revokeBy(pool, columns[0], token).then(function(revoked) {
-      return revoked || revokeBy(pool, columns[1], token);
+  saveRefreshToken(token) {
+    return transaction(this.pool, function(client) {
+      return lockFamilies(client, token.familyId ? [token.familyId] : [])
+        .then(function() {
+          return insertToken(client, token);
+        });
+    }).then(function() {
+      return token;
     });
+  }
+
+  revoke(value, tokenType) {
+    return revokeBy(this.pool, tokenType === 'refresh_token' ? 'refresh_token' : 'access_token', value);
   }
 
   rotate(current, next) {
@@ -194,7 +211,7 @@ class PostgresTokenService extends authorization.AbstractTokenService {
     return transaction(this.pool, function(client) {
       return lockFamilies(client, [current.familyId || next.familyId])
         .then(function() {
-          return client.query('UPDATE oauth_tokens SET revoked_at = now(), rotated_at = now() WHERE refresh_token = $1 AND revoked_at IS NULL', [digest(current.refreshToken)]);
+          return client.query('UPDATE oauth_tokens SET revoked_at = now(), rotated_at = now() WHERE refresh_token = $1 AND revoked_at IS NULL AND (family_id IS NULL OR family_id NOT IN (SELECT family_id FROM oauth_revoked_families))', [digest(current.refreshToken)]);
         })
         .then(function(claim) {
           if (!claim.rowCount) {
@@ -212,21 +229,35 @@ class PostgresTokenService extends authorization.AbstractTokenService {
     });
   }
 
-  exchangeCode(authorizationCode, token) {
+  hasLiveRefreshToken(familyId) {
+    return this.pool.query('SELECT 1 FROM oauth_tokens WHERE family_id = $1 AND refresh_token IS NOT NULL AND revoked_at IS NULL AND (refresh_token_expires_on IS NULL OR refresh_token_expires_on > now()) LIMIT 1', [familyId])
+      .then(function(result) {
+        return result.rowCount > 0;
+      });
+  }
+
+  isWithinReplayGrace(tombstone, graceSeconds) {
+    return this.pool.query('SELECT 1 FROM oauth_tokens WHERE refresh_token = $1 AND rotated_at IS NOT NULL AND rotated_at >= now() - make_interval(secs => $2)', [digest(tombstone.refreshToken), graceSeconds])
+      .then(function(result) {
+        return result.rowCount > 0;
+      });
+  }
+
+  exchangeCode(code, authorizationCode, token) {
     var self = this;
     return transaction(this.pool, function(client) {
-      return client.query('DELETE FROM oauth_authorization_codes WHERE authorization_code = $1', [digest(authorizationCode.code)])
+      return client.query('DELETE FROM oauth_authorization_codes WHERE authorization_code = $1', [digest(code)])
         .then(function(claim) {
           if (!claim.rowCount) {
-            return;
+            return { kind: 'claimed' };
           }
 
           return self.afterExchangeClaim()
             .then(function() {
-              return insertToken(client, token);
+              return insertToken(client, Object.assign({}, token, { code: code }));
             })
             .then(function() {
-              return token;
+              return { kind: 'exchanged', token: token };
             });
         });
     });
@@ -238,42 +269,53 @@ class PostgresTokenService extends authorization.AbstractTokenService {
       return db.query('SELECT id, family_id FROM oauth_tokens WHERE authorization_code = $1 AND ($2::text IS NULL OR client_id = $2) AND ($3::text IS NULL OR code_verifier_hash = $3)', [
         digest(code),
         client ? client.id : null,
-        codeVerifierHash || null
+        codeVerifierHash === undefined ? null : codeVerifierHash
       ])
         .then(function(result) {
           issued = result.rows;
-          return lockFamilies(db, Array.from(new Set(issued.map(function(row) {
+          return revokeFamiliesIn(db, issued.map(function(row) {
             return row.family_id;
-          }).filter(Boolean))));
+          }).filter(Boolean));
         })
         .then(function() {
           if (!issued.length) {
-            return { rowCount: 0 };
+            return false;
           }
 
-          return db.query('UPDATE oauth_tokens SET revoked_at = now() WHERE revoked_at IS NULL AND (id = ANY($1::uuid[]) OR family_id = ANY($2::text[]))', [
+          return db.query('UPDATE oauth_tokens SET revoked_at = now() WHERE revoked_at IS NULL AND id = ANY($1::uuid[])', [
             issued.map(function(row) {
               return row.id;
-            }),
-            issued.map(function(row) {
-              return row.family_id;
-            }).filter(Boolean)
-          ]);
-        })
-        .then(function(result) {
-          return result.rowCount > 0;
+            })
+          ]).then(function() {
+            return true;
+          });
         });
     });
   }
 
   revokeFamily(familyId) {
     return transaction(this.pool, function(client) {
-      return lockFamilies(client, [familyId])
-        .then(function() {
-          return client.query('UPDATE oauth_tokens SET revoked_at = now() WHERE family_id = $1 AND revoked_at IS NULL', [familyId]);
-        })
+      return revokeFamiliesIn(client, [familyId]);
+    });
+  }
+
+  revokeByUser(userId) {
+    if (!UUID.test(userId)) {
+      return Promise.resolve(false);
+    }
+
+    return transaction(this.pool, function(client) {
+      return client.query('SELECT DISTINCT family_id FROM oauth_tokens WHERE user_id = $1 AND family_id IS NOT NULL', [userId])
         .then(function(result) {
-          return result.rowCount > 0;
+          return revokeFamiliesIn(client, result.rows.map(function(row) {
+            return row.family_id;
+          }));
+        })
+        .then(function(familiesRevoked) {
+          return client.query('UPDATE oauth_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL', [userId])
+            .then(function(result) {
+              return familiesRevoked || result.rowCount > 0;
+            });
         });
     });
   }
@@ -287,8 +329,28 @@ class PostgresTokenService extends authorization.AbstractTokenService {
   }
 }
 
+// Lock each family, record it as revoked so a successor saved later is stored
+// revoked, and revoke its live tokens. Resolves whether any token was revoked.
+function revokeFamiliesIn(client, familyIds) {
+  var unique = Array.from(new Set(familyIds));
+  if (!unique.length) {
+    return Promise.resolve(false);
+  }
+
+  return lockFamilies(client, unique)
+    .then(function() {
+      return client.query('INSERT INTO oauth_revoked_families(family_id) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING', [unique]);
+    })
+    .then(function() {
+      return client.query('UPDATE oauth_tokens SET revoked_at = now() WHERE family_id = ANY($1::text[]) AND revoked_at IS NULL', [unique]);
+    })
+    .then(function(result) {
+      return result.rowCount > 0;
+    });
+}
+
 function insertToken(db, token) {
-  return db.query('INSERT INTO oauth_tokens(id, access_token, access_token_expires_on, client_id, refresh_token, refresh_token_expires_on, user_id, scope, authorization_code, code_verifier_hash, family_id, family_created_at, authentication_context) VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)', [
+  return db.query('INSERT INTO oauth_tokens(id, access_token, access_token_expires_on, client_id, refresh_token, refresh_token_expires_on, user_id, scope, authorization_code, code_verifier_hash, family_id, family_created_at, authentication_context, revoked_at) SELECT gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text, $11, $12, CASE WHEN EXISTS (SELECT 1 FROM oauth_revoked_families WHERE family_id = $10::text) THEN now() END', [
     digest(token.accessToken),
     token.accessTokenExpiresAt || null,
     token.client.id,
@@ -332,10 +394,10 @@ function toRefreshToken(row, refreshToken) {
   });
 }
 
-class PostgresAuthorizationCodeService extends authorization.AbstractAuthorizationCodeService {
+class PostgresAuthorizationCodeService {
   constructor(options) {
-    super(options);
     this.pool = (options && options.pool) || pg;
+    Object.assign(this, authorization.authorizationCodeServiceDefaults(options));
   }
 
   get(code) {
@@ -380,7 +442,7 @@ class PostgresAuthorizationCodeService extends authorization.AbstractAuthorizati
   }
 
   revoke(code) {
-    return this.pool.query('DELETE FROM oauth_authorization_codes WHERE authorization_code = $1', [digest(typeof code === 'string' ? code : code.code)])
+    return this.pool.query('DELETE FROM oauth_authorization_codes WHERE authorization_code = $1', [digest(code)])
       .then(function(result) {
         return result.rowCount > 0;
       });
@@ -389,7 +451,9 @@ class PostgresAuthorizationCodeService extends authorization.AbstractAuthorizati
 
 module.exports.PostgresClientService = PostgresClientService;
 module.exports.PostgresUserService = PostgresUserService;
-module.exports.PostgresTokenService = PostgresTokenService;
+module.exports.PostgresTokenStore = PostgresTokenStore;
+module.exports.tokenPolicy = tokenPolicy;
+module.exports.tokenGenerator = tokenGenerator;
 module.exports.PostgresAuthorizationCodeService = PostgresAuthorizationCodeService;
 module.exports.digest = digest;
 

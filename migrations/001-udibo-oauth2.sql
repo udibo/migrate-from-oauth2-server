@@ -59,3 +59,10 @@ CREATE UNIQUE INDEX oauth_tokens_access_token ON oauth_tokens USING btree (acces
 CREATE UNIQUE INDEX oauth_tokens_refresh_token ON oauth_tokens USING btree (refresh_token);
 CREATE INDEX oauth_tokens_family_id ON oauth_tokens USING btree (family_id);
 CREATE INDEX oauth_tokens_authorization_code ON oauth_tokens USING btree (authorization_code);
+
+-- A revoked rotation family stays revoked, so a successor that a concurrent
+-- rotation saves after the revocation is stored already revoked.
+CREATE TABLE oauth_revoked_families (
+  family_id text PRIMARY KEY,
+  revoked_at timestamp with time zone NOT NULL DEFAULT now()
+);

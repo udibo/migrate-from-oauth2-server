@@ -78,7 +78,7 @@ function getSecret(accessToken) {
 function stepZeroDatabase(db) {
   var hour = 60 * 60 * 1000;
   var clients = [{ id: CLIENT.id, secret: CLIENT.secret }, { id: EMPTY_SECRET_CLIENT, secret: '' }].concat(LEGACY_CLIENTS);
-  return db.query('DROP TABLE IF EXISTS oauth_tokens, oauth_authorization_codes, oauth_clients, users')
+  return db.query('DROP TABLE IF EXISTS oauth_revoked_families, oauth_tokens, oauth_authorization_codes, oauth_clients, users')
     .then(function() {
       return db.query(fs.readFileSync(path.join(root, 'schema.sql'), 'utf8'));
     })

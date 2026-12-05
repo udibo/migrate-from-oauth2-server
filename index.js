@@ -52,23 +52,26 @@ function loginRedirect(returnTo) {
 var issuer = process.env.ISSUER || 'http://localhost:3000';
 var clientService = new model.PostgresClientService();
 var userService = new model.PostgresUserService();
-var tokenService = new model.PostgresTokenService({
-  accessTokenLifetime: lifetime(process.env.ACCESS_TOKEN_LIFETIME, 60 * 60),
-  refreshTokenLifetime: lifetime(process.env.REFRESH_TOKEN_LIFETIME, 60 * 60 * 24 * 14),
-  defaultScope: 'account'
-});
+var tokenService = new model.PostgresTokenStore();
 var authorizationCodeService = new model.PostgresAuthorizationCodeService({
   lifetime: lifetime(process.env.AUTHORIZATION_CODE_LIFETIME, 5 * 60)
 });
-
-function grantServices() {
-  return { clientService: clientService, tokenService: tokenService, authorizationCodeService: authorizationCodeService };
-}
+var services = {
+  clientService: clientService,
+  tokenService: tokenService,
+  authorizationCodeService: authorizationCodeService,
+  tokenPolicy: model.tokenPolicy({
+    accessTokenLifetime: lifetime(process.env.ACCESS_TOKEN_LIFETIME, 60 * 60),
+    refreshTokenLifetime: lifetime(process.env.REFRESH_TOKEN_LIFETIME, 60 * 60 * 24 * 14),
+    defaultScope: 'account'
+  }),
+  tokenGenerator: model.tokenGenerator()
+};
 
 var oauth = new ExpressAuthorizationServer({
   resolve: function() {
     return {
-      services: { clientService: clientService, tokenService: tokenService },
+      services: services,
       issuer: issuer,
       authorizationEndpoint: issuer + '/oauth/authorize',
       tokenEndpoint: issuer + '/oauth/token',
@@ -80,9 +83,9 @@ var oauth = new ExpressAuthorizationServer({
     return client.confidential === true && client.id === token.client.id;
   },
   grants: {
-    authorization_code: new grants.AuthorizationCodeGrant({ resolve: grantServices }),
-    refresh_token: new grants.RefreshTokenGrant({ resolve: grantServices }),
-    client_credentials: new grants.ClientCredentialsGrant({ resolve: grantServices })
+    authorizationCode: new grants.AuthorizationCodeGrant({ allowRefreshToken: true }),
+    refreshToken: new grants.RefreshTokenGrant(),
+    clientCredentials: new grants.ClientCredentialsGrant()
   }
 });
 

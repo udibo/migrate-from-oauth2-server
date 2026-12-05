@@ -14,13 +14,13 @@ import {
   runCodeExchangeContractTests,
   runTokenReaderContractTests,
   runTokenRotationContractTests,
-  runTokenServiceContractTests,
+  runTokenStoreContractTests,
   runUserServiceContractTests
 } from '@udibo/oauth2/testing/contract';
 import model from '../model.js';
 
 const setup = fileURLToPath(new URL('../scripts/setup-db.js', import.meta.url));
-const pool = new model.PostgresTokenService().pool;
+const pool = new model.PostgresTokenStore().pool;
 
 function resetDatabase() {
   execFileSync(process.execPath, [setup], { stdio: 'inherit' });
@@ -31,7 +31,7 @@ function makeUser(seq) {
 }
 
 async function emptyTables() {
-  await pool.query('TRUNCATE oauth_tokens, oauth_authorization_codes, oauth_clients, users');
+  await pool.query('TRUNCATE oauth_revoked_families, oauth_tokens, oauth_authorization_codes, oauth_clients, users');
 }
 
 async function addUser(service, user, password) {
@@ -48,7 +48,7 @@ async function addClient(service, client, secret, ownerUserId) {
   ]);
 }
 
-class HeldTokenService extends model.PostgresTokenService {
+class HeldTokenStore extends model.PostgresTokenStore {
   constructor(barriers) {
     super();
     this.barriers = barriers;
@@ -68,7 +68,7 @@ async function makeServices(barriers) {
   return {
     userService: new model.PostgresUserService(),
     clientService: new model.PostgresClientService(),
-    tokenService: barriers ? new HeldTokenService(barriers) : new model.PostgresTokenService(),
+    tokenService: barriers ? new HeldTokenStore(barriers) : new model.PostgresTokenStore(),
     authorizationCodeService: new model.PostgresAuthorizationCodeService()
   };
 }
@@ -90,7 +90,7 @@ runClientServiceContractTests({ makeServices: () => makeServices(), addUser, add
 
 runAuthorizationCodeServiceContractTests({ makeServices: () => makeServices(), addUser, addClient, makeUser });
 
-runTokenServiceContractTests({ makeServices: () => makeServices(), addUser, addClient, makeUser });
+runTokenStoreContractTests({ makeServices: () => makeServices(), addUser, addClient, makeUser });
 
 runTokenRotationContractTests({ makeServices, addUser, addClient, makeUser });
 
@@ -112,7 +112,7 @@ runTokenReaderContractTests({
     });
     const valid = await services.tokenService.save(token('read write'));
     const revoked = await services.tokenService.save(token('read'));
-    await services.tokenService.revoke(revoked);
+    await services.tokenService.revoke(revoked.accessToken, 'access_token');
     return {
       reader: services.tokenService,
       validAccessToken: valid.accessToken,

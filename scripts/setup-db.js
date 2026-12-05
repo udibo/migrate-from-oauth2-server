@@ -15,7 +15,7 @@ var client = new pg.Client({ connectionString: process.env.DATABASE_URL });
 
 client.connect()
   .then(function() {
-    return client.query('DROP TABLE IF EXISTS oauth_tokens, oauth_authorization_codes, oauth_clients, users');
+    return client.query('DROP TABLE IF EXISTS oauth_revoked_families, oauth_tokens, oauth_authorization_codes, oauth_clients, users');
   })
   .then(function() {
     return client.query(fs.readFileSync(path.join(root, 'schema.sql'), 'utf8'));
