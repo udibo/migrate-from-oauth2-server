@@ -653,6 +653,9 @@ This run used a **local Udibo development server**, not Udibo's hosted
 service, on 2026-11-05. It ran Udibo's import tool directly instead of
 sending the file, so it shows what the import does, not the hand-off.
 
+The app has since moved to `@udibo/oauth2` 0.99.2. Its local tests passed
+again on 2026-12-05; the run against Udibo below has not been repeated.
+
 - **Versions:** Udibo at commit `352558e`, whose server runs `@udibo/oauth2`
   0.45.1; this app at step 3 with `@udibo/oauth2` 0.46.0; Node.js 26.12.1;
   PostgreSQL 18.1.
@@ -736,7 +739,7 @@ change to the package:
 var model = require('./model'); // model.js from the step-1-udibo-package tag
 
 var udiboTokens = new JwksTokenReader({ issuer: issuer, audience: audience, getClient: getClient, getUser: getUser });
-var stepOneTokens = new model.PostgresTokenService(); // reads the step-1 database
+var stepOneTokens = new model.PostgresTokenStore(); // reads the step-1 database
 var stepOneClients = ['example-client', 'example-machine']; // the step-1 clients this API serves
 
 function forThisApi(token) {
