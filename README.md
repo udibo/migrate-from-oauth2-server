@@ -73,7 +73,7 @@ login page, and replaces `express-oauth-server` and `oauth2-server` with
 The app stays CommonJS. It loads the package, which is ESM only, with
 `require()`, and that is why it needs Node.js 22.12 or later.
 
-Step 1 pins `@udibo/oauth2` 0.99.2.
+Step 1 pins `@udibo/oauth2` 0.114.2.
 
 ### Grants
 
@@ -96,10 +96,11 @@ their password into apps other than the site that owns it. Step 1 offers:
 ### Introspection
 
 `POST /oauth/introspect` answers only a confidential client asking about a
-token issued to it. Any other caller, including a public client, which
-authenticates with its `client_id` alone, gets `{"active":false}`. The
-server's `canIntrospectToken` option sets that policy; without one, any client
-could read any token's subject, scope and expiry.
+token issued to it. Another confidential client gets `{"active":false}`. The
+server's `canIntrospectToken` option sets that policy; without one, any
+confidential client could read any token's subject, scope and expiry. A public
+client, which authenticates with its `client_id` alone, is refused with 401
+`invalid_client` before the policy runs.
 
 ### Consent
 
@@ -236,26 +237,30 @@ splits the old model by job, and `index.js` hands each piece to the server's
   package's `defaultTokenPolicy`.
 - `tokenGenerator()` mints the token strings with the package's
   `opaqueTokenGenerator`.
-- `PostgresAuthorizationCodeService` stores codes and implements
-  `AuthorizationCodeServiceInterface`, taking code generation and expiry from
+
+Tokens and codes reach the stores as `Secret` values, which print as
+`[REDACTED]`. The stores hash each one's `expose()` text, and wrap what they
+return in a new `Secret`.
+- `PostgresAuthorizationCodeService` stores codes and implements the
+  package's `AuthorizationCodeService` interface, taking code generation and expiry from
   `authorizationCodeServiceDefaults`.
-- `PostgresClientService` implements `ClientServiceInterface`.
+- `PostgresClientService` implements the package's `ClientService` interface.
 
 | `oauth2-server` model method | `@udibo/oauth2` equivalent | Notes |
 | --- | --- | --- |
-| `getAccessToken(bearerToken)` | `TokenReaderInterface.getToken(accessToken)` | What `protect()` calls. Returns `undefined` for a revoked token. The resource server checks the expiry itself. |
-| `getClient(clientId, clientSecret)` | `ClientServiceInterface.get(id)` and `getAuthenticated(id, secret)` | One method became two: `get` looks up a client with no credential, as `/authorize` does. `getAuthenticated` checks one: a confidential client only with its correct secret, and a public client only when it presents none. |
+| `getAccessToken(bearerToken)` | `TokenReader.getToken(accessToken)` | What `protect()` calls. Returns `undefined` for a revoked token. The resource server checks the expiry itself. |
+| `getClient(clientId, clientSecret)` | `ClientService.get(id)` and `getAuthenticated(id, secret)` | One method became two: `get` looks up a client with no credential, as `/authorize` does. `getAuthenticated` checks one: a confidential client only with its correct secret, and a public client only when it presents none. |
 | `getRefreshToken(refreshToken)` | `getRefreshToken(refreshToken)` | Returns live tokens only, with `familyId`. Revoked and rotated-out tokens come from `getRevokedRefreshToken`. |
 | `getUser(username, password)` | No equivalent | Only the password grant used it, and step 1 removes that grant. The login page uses `PostgresUserService.getAuthenticated`, and `authenticateUser` uses its `get(id)`. |
 | `saveToken(token, client, user)` | `save(token)`, `saveRefreshToken(token)`, `exchangeCode(code, authorizationCode, token)`, `rotate(current, next)` | `save` stores a first issuance without a refresh token, such as a client-credentials token, and `saveRefreshToken` one with. The code grant calls `exchangeCode`, which claims the code and stores the token in one transaction, answering `exchanged`, or `claimed` when the code was already spent. The refresh grant calls `rotate`. |
 | `revokeToken(token)` | `rotate(current, next)` for a refresh, and `revoke(value, tokenType)` for revocation | `oauth2-server` called `revokeToken` to spend the old refresh token before saving the new one. `rotate` does both in one transaction, holding a lock on the rotation family. `revoke` serves `POST /oauth/revoke` (RFC 7009), which `oauth2-server` 3.0 does not have. |
-| `saveAuthorizationCode(code, client, user)` | `AuthorizationCodeServiceInterface.save(authorizationCode)` | Also stores the PKCE challenge and method, scope and nonce. |
+| `saveAuthorizationCode(code, client, user)` | `AuthorizationCodeService.save(authorizationCode)` | Also stores the PKCE challenge and method, scope and nonce. |
 | `getAuthorizationCode(authorizationCode)` | `get(code)` | |
 | `revokeAuthorizationCode(code)` | `revoke(code)`, or `exchangeCode` on the token store | It must answer `true` only for the call that removed a live code, which `DELETE … WHERE` gives. The code grant always exchanges through `exchangeCode`. |
 | `validateScope(user, client, scope)` (optional, step 0 had none) | `tokenPolicy().acceptedScope(client, user, scope)` | Step 1 uses it to apply the default scope. It answers a decision: `{ kind: "accept" }`, `{ kind: "grant", scope }` or `{ kind: "reject" }`. |
 | `verifyScope(token, scope)` (optional, step 0 had none) | `protect(requiredScope)` or `requireScope(scope)` | Scope is checked in middleware, not in the store. |
 | `generateAccessToken`, `generateRefreshToken`, `generateAuthorizationCode` (optional, step 0 had none) | `tokenGenerator()`'s `generateAccessToken` and `generateRefreshToken`, and `generateCode` | The package's defaults are used. |
-| `getUserFromClient(client)` (client credentials, step 0 had none) | `ClientServiceInterface.getUser(client)` | Resolves `oauth_clients.user_id`. Usually `NULL`, which gives a token with no user. |
+| `getUserFromClient(client)` (client credentials, step 0 had none) | `ClientService.getUser(client)` | Resolves `oauth_clients.user_id`. Usually `NULL`, which gives a token with no user. |
 | — | `revokeCode(code, client, codeVerifierHash)` | New. When a spent code is presented again, it revokes what the code issued, and every rotation of it (RFC 6819 §4.4.1.1). It does so only for the client the code was issued to, presenting the verifier that redeemed it. |
 | — | `getRevokedRefreshToken(refreshToken)` and `revokeFamily(familyId)` | New. Together they turn on refresh-token reuse detection. |
 | — | `revokeByUser(userId)` | New. Ends every token issued to a user, for a password reset or a compromised account. |
@@ -369,7 +374,7 @@ every case, and seeds them again when it finishes.
 | Step | Node.js | PostgreSQL | `@udibo/oauth2` | Last run |
 | --- | --- | --- | --- | --- |
 | `step-0-upstream` | 22 and 24 (CI), 26 (local) | 17 (CI), 18 (local) | — | 2026-11-03 |
-| `step-1-udibo-package` | 26 (local) | 16 (local) | 0.99.2 | 2026-12-05 |
+| `step-1-udibo-package` | 26 (local) | 16 (local) | 0.114.2 | 2026-12-08 |
 
 ## The upstream example's README
 

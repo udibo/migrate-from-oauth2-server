@@ -7,7 +7,7 @@
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll } from 'vitest';
-import { BasicScope } from '@udibo/oauth2/server';
+import { Scope } from '@udibo/oauth2/server';
 import {
   runAuthorizationCodeServiceContractTests,
   runClientServiceContractTests,
@@ -15,7 +15,7 @@ import {
   runTokenReaderContractTests,
   runTokenRotationContractTests,
   runTokenStoreContractTests,
-  runUserServiceContractTests
+  runUserServiceContractTests,
 } from '@udibo/oauth2/testing/contract';
 import model from '../model.js';
 
@@ -108,7 +108,7 @@ runTokenReaderContractTests({
       accessTokenExpiresAt: new Date(Date.now() + 60_000),
       client,
       user,
-      scope: new BasicScope(scope)
+      scope: new Scope(scope)
     });
     const valid = await services.tokenService.save(token('read write'));
     const revoked = await services.tokenService.save(token('read'));

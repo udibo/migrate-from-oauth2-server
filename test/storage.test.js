@@ -364,7 +364,7 @@ test('authenticates a secret with +, % or non-ASCII characters over Basic only w
   });
 });
 
-test('answers introspection only for the confidential client a token was issued to, never for a public client', function() {
+test('answers introspection only for the confidential client a token was issued to, and refuses a public client', function() {
   return db.query("INSERT INTO oauth_clients (client_id, client_secret, redirect_uri, grants) VALUES ($1, NULL, $2, '{authorization_code,refresh_token}')", [PUBLIC_CLIENT, CLIENT.redirectUri])
     .then(function() {
       return issueCode('public', PUBLIC_CLIENT);
@@ -385,8 +385,8 @@ test('answers introspection only for the confidential client a token was issued 
       assert.equal(results[0].body.active, true);
       assert.equal(results[0].body.sub, ALICE);
       assert.deepEqual(results.slice(1).map(function(result) {
-        return [result.status, result.body];
-      }), [[200, { active: false }], [200, { active: false }]]);
+        return [result.status, result.body.error];
+      }), [[401, 'invalid_client'], [401, 'invalid_client']]);
     });
 });
 

@@ -16,7 +16,7 @@
     "node": ">=22.12"
   },
   "dependencies": {
-    "@udibo/oauth2": "0.99.2",
+    "@udibo/oauth2": "0.114.2",
     "body-parser": "1.20.9",
     "co-views": "2.1.0",
     "ejs": "5.0.2",

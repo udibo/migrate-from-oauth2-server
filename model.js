@@ -10,8 +10,11 @@ var pg = new (require('pg').Pool)({ connectionString: process.env.DATABASE_URL }
 
 var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+// Tokens and codes arrive as Secret values, which print as [REDACTED], so
+// hash their exposed text.
 function digest(value) {
-  return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+  var text = value instanceof oauth2.Secret ? value.expose() : value;
+  return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
 function matchesDigest(value, expected) {
@@ -25,7 +28,7 @@ function optional(value) {
 }
 
 function toScope(value) {
-  return value ? new oauth2.BasicScope(value) : undefined;
+  return value ? new oauth2.Scope(value) : undefined;
 }
 
 function fromScope(scope) {
@@ -183,7 +186,7 @@ class PostgresTokenStore {
   }
 
   save(token) {
-    if (typeof token.refreshToken === 'string') {
+    if (token.refreshToken !== undefined) {
       return Promise.reject(new TypeError('save takes no refresh token; use saveRefreshToken'));
     }
     return insertToken(this.pool, token).then(function() {
@@ -375,7 +378,7 @@ function revokeBy(pool, column, value) {
 
 function toToken(row, accessToken) {
   return {
-    accessToken: accessToken,
+    accessToken: new oauth2.Secret(accessToken),
     accessTokenExpiresAt: optional(row.access_token_expires_on),
     client: { id: row.client_id },
     user: row.user_id ? { id: row.user_id } : undefined,
@@ -386,7 +389,7 @@ function toToken(row, accessToken) {
 
 function toRefreshToken(row, refreshToken) {
   return Object.assign(toToken(row, ''), {
-    refreshToken: refreshToken,
+    refreshToken: new oauth2.Secret(refreshToken),
     refreshTokenExpiresAt: optional(row.refresh_token_expires_on),
     familyId: optional(row.family_id),
     familyCreatedAt: optional(row.family_created_at),
@@ -410,7 +413,7 @@ class PostgresAuthorizationCodeService {
         }
 
         return {
-          code: code,
+          code: new oauth2.Secret(code),
           expiresAt: row.expires_at,
           redirectUri: optional(row.redirect_uri),
           client: { id: row.client_id },
