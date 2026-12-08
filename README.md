@@ -640,8 +640,8 @@ Then delete the file.
 
 On 2026-11-05 we ran the import tool directly on a local Udibo development server. The run below records what happened to two synthetic users. Hosted hand-off and first sign-in after a hosted import need a separate rehearsal.
 
-The app has since moved to `@udibo/oauth2` 0.99.2. Its local tests passed
-again on 2026-12-05; the run against Udibo below has not been repeated.
+The app has since moved to `@udibo/oauth2` 0.114.2. Its local tests passed
+again on 2026-12-08; the run against Udibo below has not been repeated.
 
 - **Versions:** the app used `@udibo/oauth2` 0.46.0, the development server used 0.45.1, with Node.js 26.12.1 and PostgreSQL 18.1.
 - **Tenant:** a new tenant with this app registered as a confidential client
@@ -713,7 +713,7 @@ window short.
 
 The tagged app accepts tokens from one issuer. To stage a transition, retain the configured `JwksTokenReader` for Udibo JWTs and the step-1 `PostgresTokenStore` for opaque tokens. Give the old reader an explicit list of the clients allowed to call this API because its tokens carry no audience.
 
-If the first reader rejects a token or cannot load its issuer’s keys, still try the second reader. Grant access only when a reader validates the token for this API. Record operational failures without logging tokens. Rehearse both issuers and a key-service outage before moving a client. The example CI does not exercise this two-server deployment. [Package switch-over guide](https://github.com/udibo/oauth2/blob/0.99.2/typescript/docs/guides/migrate-from-another-provider.md)
+If the first reader rejects a token or cannot load its issuer’s keys, still try the second reader. Grant access only when a reader validates the token for this API. Record operational failures without logging tokens. Rehearse both issuers and a key-service outage before moving a client. The example CI does not exercise this two-server deployment. [Package switch-over guide](https://github.com/udibo/oauth2/blob/0.114.2/typescript/docs/guides/migrate-from-another-provider.md)
 - **The second reader needs the step-1 database,** the same one the step-1
   server writes. Step 1's introspection endpoint is no substitute: it answers
   a client only about the client's own tokens, so an API cannot ask it about
@@ -1036,9 +1036,9 @@ and passes without running the tests.
 | --- | --- | --- | --- | --- |
 | `step-0-upstream` | 22 and 24 (CI), 26 (local) | 17 (CI), 18 (local) | — | 2026-11-03 |
 | `step-1-udibo-package` | 26 (local) | 16 (local) | 0.114.2 | 2026-12-08 |
-| `step-2-udibo-idp` | 26 (local) | — | 0.99.2 | 2026-12-05 |
-| `step-3-user-import` | 26 (local) | 16 (local) | 0.99.2 | 2026-12-05 |
-| `step-4-password-migration` | 26 (local) | 16 (local) | 0.99.2 | 2026-12-05 |
+| `step-2-udibo-idp` | 26 (local) | — | 0.114.2 | 2026-12-08 |
+| `step-3-user-import` | 26 (local) | 16 (local) | 0.114.2 | 2026-12-08 |
+| `step-4-password-migration` | 26 (local) | 16 (local) | 0.114.2 | 2026-12-08 |
 
 With `@udibo/oauth2` 0.46.0, [main CI](https://github.com/udibo/migrate-from-oauth2-server/actions/runs/46569142497) at `f20feff` exported both seed users and retired the disposable PostgreSQL users table on Node 22 and 24. The [November 30 hosted-tenant run](https://github.com/udibo/migrate-from-oauth2-server/actions/runs/46491613679) exercised the configured development tenant (20 passed, 1 skipped). The November 5 import and password upgrade above were verified by hand on a local development server.
 
