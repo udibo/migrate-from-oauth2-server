@@ -73,7 +73,7 @@ function sessionAuthRequests(req) {
 
   return {
     get: function(state) {
-      return has(state) ? pending()[state] : null;
+      return has(state) ? oauthClient.restoreAuthRequestRecord(pending()[state]) : null;
     },
     set: function(state, record) {
       var records = req.session.authRequests = pending();
@@ -81,7 +81,7 @@ function sessionAuthRequests(req) {
       states.slice(0, Math.max(0, states.length - MAX_PENDING_SIGN_INS + 1)).forEach(function(old) {
         delete records[old];
       });
-      records[state] = record;
+      records[state] = oauthClient.storedAuthRequestRecord(record);
     },
     take: function(state) {
       if (!has(state)) {
@@ -89,7 +89,7 @@ function sessionAuthRequests(req) {
       }
       var record = pending()[state];
       delete pending()[state];
-      return record;
+      return oauthClient.restoreAuthRequestRecord(record);
     },
     delete: function(state) {
       if (has(state)) {
@@ -231,7 +231,7 @@ app.get('/callback', function(req, res, next) {
       return client.exchangeAuthorizationCode(code, state, { authRequestStorage: authRequests });
     })
     .then(function(result) {
-      return userInfo(result.tokens.accessToken).then(function(claims) {
+      return userInfo(result.tokens.accessToken.expose()).then(function(claims) {
         return { result: result, claims: claims };
       });
     }, function(error) {
@@ -251,7 +251,7 @@ app.get('/callback', function(req, res, next) {
           id: signedIn.claims.sub,
           username: signedIn.claims.preferred_username || signedIn.claims.sub
         };
-        req.session.idToken = signedIn.result.tokens.idToken;
+        req.session.idToken = signedIn.result.tokens.idToken ? signedIn.result.tokens.idToken.expose() : undefined;
         res.redirect(localPath(signedIn.result.returnTo) || '/home');
       });
     })
