@@ -3,9 +3,18 @@ updates:
   - package-ecosystem: npm
     directory: /
     schedule:
-      interval: daily
+      interval: weekly
+      day: monday
+      time: "06:00"
+    cooldown:
+      default-days: 3
+      exclude:
+        - "@udibo/oauth2"
     allow:
       - dependency-name: "@udibo/oauth2"
+    groups:
+      weekly-oauth2:
+        patterns: ["@udibo/oauth2"]
     commit-message:
       prefix: "deps"
     labels: []
