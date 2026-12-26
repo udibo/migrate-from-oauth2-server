@@ -18,6 +18,16 @@ Use the tags to inspect the code changes. Use this README on `main` for the corr
 | `step-3-user-import` | Export users from PostgreSQL for import. After verification and client cutover, retire the source users table. |
 | `step-4-password-migration` | Optional, instead of step 3's import: users imported without a hash, each password checked once at sign-in against an endpoint in front of the users table |
 
+## Running the current app
+
+`main` uses `@udibo/oauth2` 0.133.0. The step tags keep their original
+dependencies. Use `main` for the current local rehearsal and the tags to
+reproduce the individual steps.
+
+The client discovers the issuer's signing keys from `jwks_uri` and verifies
+ID token signatures. Keep the loopback host spelled exactly as registered.
+The API rejects DPoP-bound tokens sent as bearer tokens.
+
 ## Step 0: the upstream example
 
 The first commit copies the example verbatim; [UPSTREAM.md](UPSTREAM.md)
@@ -603,15 +613,10 @@ and `*.ndjson.partial`, in case one is written inside it.
 
 ### Import the file
 
-Today, Udibo runs the import for you: you send the file, Udibo imports it
-into your tenant and returns the import report: the number of users
-imported, the number skipped because their username was already taken, and
-each record it refused, with the reason. Each imported user keeps their
-`legacyCredential` until their first sign-in.
-
-Importing the same file again imports no one: every user is skipped as a
-duplicate, and a user who has already signed in keeps their upgraded
-password.
+As a tenant owner, open **Users** → **More ways to add** → **Import users**.
+[Upload the NDJSON file and review the preview](https://www.udibo.com/docs/identity/user-import#import-from-the-dashboard)
+before confirming. Reimporting skips existing usernames and leaves their
+passwords unchanged.
 
 For a newly imported username with a supported bcrypt hash, verify the following at the destination. The manual rehearsal below records the outcome for the seeded accounts.
 
@@ -638,9 +643,9 @@ Then delete the file.
 
 #### Verified against Udibo
 
-On 2026-11-05 we ran the import tool directly on a local Udibo development server. The run below records what happened to two synthetic users. Hosted hand-off and first sign-in after a hosted import need a separate rehearsal.
+On 2026-11-05 we ran the import tool directly on a local Udibo development server. The run below records what happened to two synthetic users. Dashboard import and first sign-in after a hosted import need a separate rehearsal.
 
-The app has since moved to `@udibo/oauth2` 0.114.2. Its local tests passed
+In December the app moved to `@udibo/oauth2` 0.114.2. Its local tests passed
 again on 2026-12-08; the run against Udibo below has not been repeated.
 
 - **Versions:** the app used `@udibo/oauth2` 0.46.0, the development server used 0.45.1, with Node.js 26.12.1 and PostgreSQL 18.1.
@@ -910,10 +915,9 @@ protection** → **Mode** is **Enforce**, the default.
 
 ### Import one user first, then the rest
 
-Udibo runs the import on a hosted tenant: you send the file and ask
-([Udibo runs the import for you](https://www.udibo.com/docs/identity/user-import#udibo-runs-the-import-for-you)).
+Use the [dashboard import](https://www.udibo.com/docs/identity/user-import#import-from-the-dashboard).
 A wrong `subject` looks like a wrong password every time, and a mapping
-cannot be corrected after the import, so send a file with one test user's
+cannot be corrected after the import, so upload a file with one test user's
 line first:
 
 ```sh
@@ -928,7 +932,7 @@ When it is refused although the password is right, the latest
 when the endpoint was reached and gave no usable answer, `wrong_password`
 when it answered `no_match`, `not_checked` when Udibo paused checks, and
 `no_password` when the source is off, past its end date, or protection is
-not on Enforce. Then send the full file; it skips the test user.
+not on Enforce. Then upload the full file; it skips the test user.
 
 **Status** on the Migration page then shows **Pending users** and
 **Migrated users**.
@@ -974,8 +978,7 @@ end date no later than you need.
   `auth.password.upgraded` with `verifierId` `remote:endpoint`. Her pending
   state was replaced by a Udibo password hash, and with the endpoint stopped
   she signed in again.
-- **Not run here:** a hosted tenant, the dashboard's forms, and the import
-  Udibo runs for you. The live-tenant workflow signs in as a user created in
+- **Not run here:** a hosted tenant, the dashboard's forms, and a hosted import. The live-tenant workflow signs in as a user created in
   Udibo, so it never reaches a check.
 
 ## Test
@@ -1031,6 +1034,10 @@ every Monday. Until every secret above is set, it reports which are missing
 and passes without running the tests.
 
 ## Tested with
+
+The [December 21, 2026 hosted run](https://github.com/udibo/migrate-from-oauth2-server/actions/runs/50830564015) on 0.114.2 passed 20 tests and skipped one.
+
+On 2026-12-26 the local suite and Chromium sign-in, protected home page and sign-out ran on `main` with 0.133.0, Node 26 and PostgreSQL 18. The table records earlier runs.
 
 | Step | Node.js | PostgreSQL | `@udibo/oauth2` | Recorded step run |
 | --- | --- | --- | --- | --- |
