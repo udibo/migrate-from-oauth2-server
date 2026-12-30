@@ -19,7 +19,7 @@
     "node": ">=22.12"
   },
   "dependencies": {
-    "@udibo/oauth2": "0.133.0",
+    "@udibo/oauth2": "0.137.1",
     "bcryptjs": "3.0.3",
     "co-views": "2.1.0",
     "ejs": "5.0.2",
